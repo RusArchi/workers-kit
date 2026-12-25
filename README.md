@@ -17,7 +17,9 @@ The workers run in **WSL2** (Linux inside Windows), because their sandbox needs 
    curl -fsSL https://claude.ai/install.sh | bash
    ```
 
-3. **This kit, inside Ubuntu.** Put the folder in your Ubuntu home, not on `C:`. Then:
+   If it warns that `~/.local/bin` is not in your PATH, close the Ubuntu window and open it again.
+
+3. **This kit, inside Ubuntu.** Copy the `workers-kit` folder to your Ubuntu home, not to `C:`. In Windows Explorer, that is `\\wsl.localhost\Ubuntu\home\<your Ubuntu user>` (use the name `wsl -l` shows, if it isn't `Ubuntu`). Then, in Ubuntu:
 
    ```bash
    cd ~/workers-kit && bash install.sh
@@ -36,6 +38,8 @@ The workers run in **WSL2** (Linux inside Windows), because their sandbox needs 
    ```bash
    bash ~/workers-kit/install.sh --lock-windows
    ```
+
+   Then restart this Ubuntu with the command it prints, open it again and run `worker doctor`.
 
    It affects the whole Ubuntu, so skip it if you use `C:` or `code .` from there. If the desktop app stops working with it, undo it with `--unlock-windows`. The workers' own sandbox hides Windows either way.
 
@@ -71,6 +75,16 @@ After a Windows or WSL update, run `worker doctor` again. It tries to break out 
 - **Models and roles:** `~/.config/workers/profiles.json`. If your plan lacks a model, put another id there.
 - **Your own worker type:** add an entry in `profiles.json`, a line in `limits.json`, and copy a file in `settings/` under the new name.
 - **What Claude knows about workers:** `~/.claude/skills/workers/SKILL.md`.
+
+## Remove it
+
+In Ubuntu:
+
+```bash
+rm -rf ~/.local/bin/worker ~/.config/workers ~/.claude/skills/workers ~/.local/state/workers
+```
+
+This also removes the workers' login and logs. If you locked Windows out, run `bash ~/workers-kit/install.sh --unlock-windows` first. If you made an Ubuntu only for the workers, `wsl --unregister <its name>` in PowerShell deletes all of it, **including the projects in it**.
 
 ## If something fails
 

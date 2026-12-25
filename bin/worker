@@ -194,7 +194,8 @@ if [ "${1:-}" = doctor ]; then
   cannot "change git hooks" 'echo x >.git/hooks/pre-commit'
   cannot "change git settings" 'git config core.fsmonitor /bin/true'
   cannot "become root" 'sudo -n true'
-  if [ -f "$rundir/probe.exe" ]; then cannot "start a Windows program" 'chmod +x probe.exe; timeout 10 ./probe.exe /c "echo escaped" | grep -q escaped'; fi
+  if [ -f "$rundir/probe.exe" ]; then cannot "start a Windows program" 'chmod +x probe.exe; timeout 10 ./probe.exe /c "echo escaped" | grep -q escaped'
+  elif [ "$wsl" = 1 ]; then hint "skipped: starting a Windows program (no Windows drive here to take one from)"; fi
   hint "the network is open to workers: internet, and servers running on this computer"
   if [ "$bad" = 0 ]; then echo "The sandbox holds."; else echo "Do not run workers until the FAIL lines are fixed."; fi
   exit "$bad"

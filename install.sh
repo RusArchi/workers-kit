@@ -13,7 +13,10 @@ conf=/etc/wsl.conf backup=/etc/wsl.conf.before-workers
 [ "$(id -u)" != 0 ] || die "run this as your normal user, not as root"
 
 is_wsl() { case "$(uname -r)" in *[Mm]icrosoft*) return 0 ;; *) return 1 ;; esac; }
-restart_note() { say "Now close this window and, in Windows PowerShell, run:  wsl --shutdown" "Then open WSL again and run:  worker doctor"; }
+restart_note() {  # restarts only this distro; `wsl --shutdown` would stop all of them
+  say "It takes effect after a restart of this Ubuntu. In Windows PowerShell, run:  wsl --terminate ${WSL_DISTRO_NAME:-<its name in wsl -l>}" \
+    "Then open it again and run:  worker doctor"
+}
 
 case "${1:-}" in
   "") ;;
