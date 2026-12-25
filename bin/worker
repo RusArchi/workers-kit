@@ -21,7 +21,8 @@
 #     --no-sandbox         run without the sandbox (not advised: only the permission rules are left)
 #                          The sandbox (bwrap) is on by default: your home folder, the Windows drives, /run (Docker, WSL's
 #                          Windows bridge) and your environment variables are hidden; the system is read-only; writable are only
-#                          the working folder, --add-dir folders, the worktree and the workers' own Claude folder.
+#                          the working folder, --add-dir folders, the worktree and the workers' own Claude folder. Existing git hooks and settings, .claude/ and
+#                          .mcp.json in them stay read-only (--add-dir <folder> opens a locked folder; submodules aren't covered).
 #                          The network is NOT restricted. Inside it Bash is allowed whole (deny rules still win).
 #     --no-review          coder only: skip the auto-review (for runs whose diff is throwaway)
 #     --dry-run            print the command and stop
@@ -71,12 +72,61 @@ check_folder() {
   case "$1/" in "$HOME/.claude/"*|"$HOME/.ssh/"*|"$home/"*|"$claude_home/"*|"$HOME/.local/bin/"*) die "$1 is not a project folder" ;; esac
 }
 
+# Some files in the writable folders make a LATER git or Claude session, outside the sandbox, run commands: git's hooks
+# and settings, the pointers to a worktree's git folder, .claude/ and .mcp.json. They are locked read-only. One that
+# doesn't exist yet can't be: check_planted looks for it after the run. A path given as --add-dir stays writable.
+dirs=() locks=() pins=() watch_new=() planted=""
+lock() {
+  local p=$1 d base="" up c=()
+  for d in "${dirs[@]}"; do
+    [ "$p" != "$d" ] || return 0
+    case "$p" in "$d"/*) [ ${#d} -le ${#base} ] || base=$d ;; esac
+  done
+  [ -n "$base" ] || return 0   # not writable in the sandbox anyway; binding it would only show it
+  if [ ! -e "$p" ]; then watch_new+=("$p"); return 0; fi
+  # A mount can't be renamed, but a folder above it can: pin those too, or the worker swaps the whole folder.
+  up=$(dirname "$p")
+  while [ "$up" != "$base" ]; do
+    for d in ${locks[@]+"${locks[@]}"}; do [ "$d" != "$up" ] || return 0; done
+    c+=("$up"); up=$(dirname "$up")
+  done
+  locks+=("$p"); pins+=(${c[@]+"${c[@]}"})
+}
+lock_repo() {  # the files above for one writable folder
+  local d=$1 top common h w wtc
+  lock "$d/.claude"; lock "$d/.mcp.json"
+  [ -d "$d/.git" ] || lock "$d/.git"   # a worktree's pointer file, or a repo the worker makes
+  common=$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || top=$d
+  [ "${dry:-0}" = 1 ] || [ ! -w "$common" ] || mkdir -p "$common/hooks"
+  lock "$common/hooks"; lock "$common/config"; lock "$common/commondir"
+  h=$(git -C "$d" config --type=path core.hooksPath 2>/dev/null) || h=""
+  case "$h" in "") ;; /*) lock "$(readlink -m "$h")" ;; *) lock "$(readlink -m "$top/$h")" ;; esac
+  wtc=$(git -C "$d" config --type=bool extensions.worktreeConfig 2>/dev/null) || wtc=false
+  for w in "$common" "$common"/worktrees/*; do
+    [ -d "$w" ] || continue
+    [ "$w" = "$common" ] || { lock "$w/commondir"; lock "$w/gitdir"; }
+    [ "$wtc" = false ] || lock "$w/config.worktree"
+  done
+}
+check_planted() {  # before the launcher's own git calls, and again after the done check
+  local p
+  for p in ${watch_new[@]+"${watch_new[@]}"}; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    case ", $planted, " in *", $p, "*) ;; *)
+      planted+="${planted:+, }$p"
+      echo "worker: WARNING: the worker created $p. Read it before you open Claude or use git there." >&2 ;;
+    esac
+    [ "${p##*/}" != commondir ] || mv -f "$p" "$p.from-worker"   # git would take its settings from where it points
+  done
+}
+
 # build_sandbox: sets bw=(bwrap ... --) for $rundir, with $dir, $brief, $add_dirs and the worktree.
 # A whitelist: the home folder is empty except the paths bound back below.
 # --unshare-pid: when claude ends or bwrap is killed, everything it started dies too. bwrap does not forward signals,
 # so the stops signal claude itself, found through --info-fd (see sig_run).
 build_sandbox() {
-  local p t gitdir proj path="" link target g overlay
+  local p t gitdir proj path="" link target mode overlay
   # PATH without the Windows folders WSL may add
   while IFS= read -r p; do case "$p" in ""|/mnt/*) ;; *) path+=${path:+:}$p ;; esac; done < <(tr ':' '\n' <<<"$PATH")
   bw=(bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc --info-fd 3
@@ -112,35 +162,19 @@ build_sandbox() {
     if [ "$overlay" = 1 ]; then bw+=(--overlay-src "$target" --tmp-overlay "$target"); else bw+=(--ro-bind "$target" "$target"); fi
   done < <(find "$(git -C "$rundir" rev-parse --show-toplevel 2>/dev/null || echo "$rundir")" -maxdepth 4 \
     \( -name .git -o -name node_modules -type d \) -prune -o -name node_modules -type l -print 2>/dev/null)
-  # Writable last, so they win over a read-only parent.
-  gitdir=$(git -C "$rundir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || gitdir=""
-  [ "$worktree" = 0 ] || bw+=(--bind "$wt_path" "$wt_path")
-  for p in "$rundir" ${gitdir:+"$gitdir"} ${add_dirs[@]+"${add_dirs[@]}"}; do bw+=(--bind "$p" "$p"); done
-  # Read-only again: files that make YOUR later git or Claude session run commands (hooks, git settings, MCP servers).
-  if [ -n "$gitdir" ]; then
-    mkdir -p "$gitdir/hooks"
-    g=$(git -C "$rundir" rev-parse --absolute-git-dir)
-    for p in "$gitdir/hooks" "$gitdir/config" "$gitdir/config.worktree" "$g/commondir" "$g/gitdir" "$g/config.worktree"; do
-      bw+=(--ro-bind-try "$p" "$p")
-    done
-    p=$(git -C "$rundir" rev-parse --show-toplevel)/.git
-    [ ! -f "$p" ] || bw+=(--ro-bind-try "$p" "$p")
-  fi
-  for p in .claude .mcp.json; do bw+=(--ro-bind-try "$rundir/$p" "$rundir/$p"); done
-  # Such files that don't exist yet can't be locked; check_planted looks for them after the run.
-  watch=("$rundir/.claude" "$rundir/.mcp.json" "${gitdir:-$rundir/.git}${gitdir:+/commondir}") watch_new=()
-  for p in "${watch[@]}"; do [ -e "$p" ] || watch_new+=("$p"); done
+  dirs=() locks=() pins=() watch_new=()
+  # Writable last, so they win over a read-only parent: the working folder, its repo's git folder, --add-dir, the worktree.
+  # With the locks inside them, each path once and a parent before what is in it (the longer path), so none hides another.
+  gitdir=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || gitdir=""
+  dirs=("$rundir" ${gitdir:+"$gitdir"} ${add_dirs[@]+"${add_dirs[@]}"})
+  [ "$worktree" = 0 ] || dirs+=("$wt_path")
+  for p in "${dirs[@]}"; do [ "$p" = "$gitdir" ] || lock_repo "$p"; done
+  while IFS=$'\t' read -r _ mode p; do bw+=("$mode" "$p" "$p"); done < <({
+    printf -- '--bind\t%s\n' "${dirs[@]}"
+    [ ${#locks[@]} = 0 ] || printf -- '--ro-bind\t%s\n' "${locks[@]}"
+    [ ${#pins[@]} = 0 ] || printf -- '--bind\t%s\n' "${pins[@]}"
+  } | awk -F'\t' '!seen[$2]++ { print length($2) "\t" $0 }' | sort -s -n -k1,1)
   bw+=(--remount-ro /home --chdir "$rundir" --)   # the empty home itself: no writes outside the binds
-}
-check_planted() {
-  local p
-  planted=""
-  for p in ${watch_new[@]+"${watch_new[@]}"}; do
-    [ -e "$p" ] || continue
-    planted+="${planted:+, }$p"
-    [ "${p##*/}" != commondir ] || mv -f "$p" "$p.from-worker"   # would redirect git's settings
-  done
-  [ -z "$planted" ] || echo "worker: WARNING: the worker created $planted. Read it before you open Claude or use git there." >&2
 }
 
 if [ "${1:-}" = login ]; then
@@ -341,7 +375,7 @@ cmd=(claude -p "Read $brief and do it."
 [ ${#extra[@]} -eq 0 ] || cmd+=("${extra[@]}")
 
 # Put the command in the sandbox; called once rundir is final (after the worktree exists).
-sbinfo="${log%.jsonl}.bwrap.json" bw=() watch_new=() planted=""
+sbinfo="${log%.jsonl}.bwrap.json" bw=()
 add_sandbox() {
   [ "$sandbox" = 1 ] || { cmd=(env CLAUDE_CONFIG_DIR="$claude_home" "${cmd[@]}"); return 0; }
   local note
@@ -583,13 +617,14 @@ if [ -n "$done_cmd" ]; then
   dc_json=$(jq -nc --arg c "$done_cmd" --arg r "$dres" --argjson rc "$drc" --argjson to "$dtimed" \
     '{command: $c, result: $r, exit_code: $rc, timed_out: $to}')
   dc_line="$dres (exit $drc): $done_cmd"
+  check_planted
 fi
 
 finished=1
-set_status "$(jq -c --arg state "$state" --argjson rc "$rc" --arg t "$(now)" --argjson refusals "$refusals" --argjson dc "$dc_json" '
+set_status "$(jq -c --arg state "$state" --argjson rc "$rc" --arg t "$(now)" --argjson refusals "$refusals" --argjson dc "$dc_json" --arg planted "$planted" '
   {state: $state, exit_code: $rc, finished_at: $t, result_subtype: (.subtype // ""), cost_usd: (.cost // 0),
    turns: (.turns // 0), refusals: $refusals, session: (.session // "?")}
-  + (if $dc then {done_check: $dc} else {} end)' <<<"$summary")"
+  + (if $dc then {done_check: $dc} else {} end) + (if $planted != "" then {planted: $planted} else {} end)' <<<"$summary")"
 
 echo
 printf '%s\n' "$text"

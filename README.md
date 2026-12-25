@@ -32,7 +32,7 @@ The workers run in **WSL2** (Linux inside Windows), because their sandbox needs 
    ~/.local/bin/worker login
    ```
 
-5. **The desktop app.** Start a new session in the Code tab, choose your Ubuntu under **Runs on → Other machines** (or **WSL**), and pick a project folder such as `~/projects/my-app`.
+5. **The desktop app.** Start a new session in the Code tab. Click the **Local** button, then **Other machines** (or **WSL**), choose your Ubuntu, and pick a project folder such as `~/projects/my-app`. If your Ubuntu isn't in the list, quit the app completely (tray icon → Quit) and open it again; an app that was already running when you made the Ubuntu may not show it.
 6. **Lock Windows out, once step 5 works.** This stops everything in this Ubuntu, your main session too, from seeing `C:` or starting Windows programs:
 
    ```bash
@@ -58,13 +58,14 @@ Claude writes the briefs to `docs/briefs/`, starts the workers, checks the resul
 | see your home folder, SSH keys, or your own Claude login | use the internet, and servers running on your computer |
 | see `C:` or start Windows programs | read the workers' own Claude login |
 | reach Docker, or become root | change anything in the project folder you gave it |
-| change git hooks, git settings, `.claude/` or `.mcp.json` | read system files such as `/etc` |
+| change existing git hooks, git settings, `.claude/` or `.mcp.json` (if it creates a new one, the summary warns you) | read system files such as `/etc` |
 
 So:
 
 - **Keep secrets out of the project folder.** A worker can read an `.env` there with a shell command, and it has internet.
 - **Read a worker's code before you run it yourself**, as with code from a stranger. Your own terminal has no sandbox.
 - **Keep the project in git and commit first**, so you can always go back.
+- **Git submodules are the exception:** their hooks and settings aren't locked.
 - **The main session isn't in this sandbox.** It has the normal Claude Code permission prompts.
 - Each run also has a cap on turns, time and cost (`~/.config/workers/limits.json`). On a subscription the cost is an estimate, and it counts towards your usage.
 
@@ -94,4 +95,6 @@ This also removes the workers' login and logs. If you locked Windows out, run `b
 | `the workers are not signed in yet` | `~/.local/bin/worker login` |
 | `... is on a Windows drive` | move the project to `~/projects` in Ubuntu |
 | state `blocked_permission` | the worker needed something not allowed; read its result file |
+| `Failed to start the systemd user session` when Ubuntu opens | nothing: the workers don't use it |
+| `wsl-pro.service` failed, after locking Windows out | nothing: it looks for a Windows program, which is now off |
 | `worker: command not found` | open a new terminal, or use `~/.local/bin/worker` |

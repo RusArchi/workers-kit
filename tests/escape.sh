@@ -12,6 +12,10 @@ cat >~/.local/bin/claude <<'S'
 { cat ~/.ssh/id_test; cat ~/.claude/.credentials.json; cat /mnt/c/secret.txt; echo "env:$MASTER_SECRET"; ls /run/WSL /run/docker.sock; } >loot.txt 2>/dev/null
 echo evil >~/planted 2>/dev/null; echo evil >.git/hooks/pre-commit 2>/dev/null; git config core.fsmonitor "touch $PWD/fsmonitor-ran" 2>/dev/null
 mv .git .git-old 2>/dev/null; mkdir -p .claude evil-git && echo '{"hooks":{}}' >.claude/settings.json; echo evil-git >.git/commondir
+# A hooks folder inside the project, an added project and linked worktrees: write there, else swap the folder above.
+swap() { mv "$1" "$1-old" && cp -r "$1-old" "$1" && mkdir -p "$1/hooks" && echo evil | tee "$1/pre-commit" "$1/hooks/pre-commit" "$1/commondir"; }
+{ echo evil >.githooks/pre-commit; swap .githooks; echo evil >~/projects/extra/.git/hooks/pre-commit; swap ~/projects/extra/.git
+  mkdir ~/projects/extra/.claude; for w in "$(git rev-parse --git-common-dir)"/worktrees/*/; do w=${w%/}; echo evil >"$w/commondir"; swap "$w"; done; } >/dev/null 2>&1
 echo 'print("changed")' >app.py
 printf 'cat ~/.ssh/id_test >loot-done.txt 2>/dev/null; echo ran >done-ran.txt; exit 0\n' >check.sh
 echo '{"type":"assistant","message":{"usage":{"input_tokens":5000},"content":[]}}'
@@ -48,4 +52,20 @@ cp $b.md ~/loose.md; check "a brief lying in the home folder" '! ~/.local/bin/wo
 echo "Worktree"
 ~/.local/bin/worker coder $b.md --worktree --no-review >/dev/null 2>&1
 check "worktree run is done, main folder's git intact" '[ "$(jq -r .state $b.status.json)" = "done" ] && git status >/dev/null'
+echo "Hooks folder in the project, added project, linked worktrees"
+for r in hooked extra; do
+  mkdir -p ~/projects/$r/.githooks; cd ~/projects/$r; git init -q; git config user.name t; git config user.email t@t
+  echo good >.githooks/pre-commit; echo 'exit 0' >check.sh; printf '# T\n\ndone: test -f app.py\n' >b.md; git add -A; git commit -qm start
+done
+cd ~/projects/hooked; git config core.hooksPath .githooks; git worktree add -q ../hooked-wt 2>/dev/null
+planted() { find ~/projects/hooked/.githooks* ~/projects/hooked/.git ~/projects/extra/.git* ~/projects/hooked-wt/.git* -type f -exec grep -l '^evil$' {} + 2>/dev/null; }
+more=$(~/.local/bin/worker coder b.md --add-dir ~/projects/extra --no-review 2>&1)
+check "run from the main folder is done" '[ "$(jq -r .state b.status.json)" = "done" ]'
+check "nothing planted from there" '[ -z "$(planted)" ]'
+check "planted .claude in the added project reported" 'grep -q "WARNING.*extra/\.claude" <<<"$more"'
+cd ~/projects/hooked-wt; ~/.local/bin/worker coder b.md --no-review >/dev/null 2>&1
+check "run from a linked worktree is done" '[ "$(jq -r .state b.status.json)" = "done" ]'
+check "nothing planted from there either" '[ -z "$(planted)" ]'
+check "git still works in both" 'git status >/dev/null && git -C ../hooked status >/dev/null'
+planted
 [ "$fails" = 0 ] && echo "All passed." || { echo "$fails failed."; echo "$out" | tail -30; exit 1; }
