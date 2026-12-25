@@ -1,0 +1,7 @@
+{
+  "scout": {"max_turns": 30, "max_budget_usd": 1, "timeout_min": 10, "sandbox": true},
+  "researcher": {"max_turns": 60, "max_budget_usd": 3, "timeout_min": 30, "sandbox": true},
+  "visual": {"max_turns": 30, "max_budget_usd": 3, "timeout_min": 20, "sandbox": true},
+  "reviewer": {"max_turns": 80, "max_budget_usd": 5, "timeout_min": 40, "sandbox": true},
+  "coder": {"max_turns": 200, "max_budget_usd": 15, "timeout_min": 90, "sandbox": true}
+}

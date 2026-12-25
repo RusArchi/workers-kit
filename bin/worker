@@ -1,0 +1,692 @@
+#!/usr/bin/env bash
+# worker: run one lean, clean-context Claude Code worker on a brief (a Markdown file).
+#   worker <profile> <brief.md> [-C <dir>] [--model <id>] [--effort <level>] [--add-dir <dir>]... [--allow <rule>]... [--name <title>]
+#          [--max-turns <n>] [--budget <usd>] [--timeout <min>] [--max-refusals <n>] [--worktree] [--no-sandbox]
+#          [--no-review] [--dry-run]
+#   worker login    sign the workers in, once (they have their own Claude login, separate from yours)
+#   worker doctor   test on this machine that the sandbox really holds
+#   worker status [<brief.md>]   the last 15 runs, or one run's status file
+#     -C <dir>             working folder (default: the current one); writing profiles write only there
+#     --model <id>         override the profile's model (full id, e.g. claude-sonnet-5-6)
+#     --effort <level>     override the profile's effort: low, medium, high, xhigh, max (no "effort" in the profile: claude's default)
+#     --add-dir <dir>      one more folder the worker may use (repeatable)
+#     --allow <rule>       one more permission rule, e.g. 'Bash(cargo clippy:*)' (repeatable; deny rules still win)
+#     --name <title>       session title (default: "<emoji> <profile>: <brief slug>")
+#     --max-turns <n>      override the profile's turn cap
+#     --budget <usd>       override the profile's budget cap (claude's stop can overshoot it)
+#     --timeout <min>      override the profile's wall-clock limit (0: none): SIGINT, SIGTERM 30 s later, SIGKILL 30 s after that
+#     --max-refusals <n>   stop after this many refused tool calls in total (default 30); the same call refused 3 times always stops it
+#     --worktree           writing profiles only: run in a new git worktree of -C's repo, on branch worker/<slug>-<YYYYMMDD-HHMM>
+#                          (never merged or removed; the summary prints the cleanup commands)
+#     --no-sandbox         run without the sandbox (not advised: only the permission rules are left)
+#                          The sandbox (bwrap) is on by default: your home folder, the Windows drives, /run (Docker, WSL's
+#                          Windows bridge) and your environment variables are hidden; the system is read-only; writable are only
+#                          the working folder, --add-dir folders, the worktree and the workers' own Claude folder.
+#                          The network is NOT restricted. Inside it Bash is allowed whole (deny rules still win).
+#     --no-review          coder only: skip the auto-review (for runs whose diff is throwaway)
+#     --dry-run            print the command and stop
+# The worker starts with only its profile: no CLAUDE.md, hooks, plugins, skills or other MCP.
+# It may read the brief's folder (other briefs, their .result.md); reading or writing elsewhere outside the working folder needs --add-dir or --allow.
+# Profiles: ~/.config/workers/profiles.json; permissions: settings/<profile>.json; caps: limits.json (turns, budget, timeout per profile).
+# Every run passes --permission-prompts none: anything not allowed is refused, never asked.
+# Log (stream-json): ~/.local/state/workers/<YYYYMMDD-HHMM>-<profile>-<slug>.jsonl
+# Its final message is also written to <brief>.result.md next to the brief; a run with no result
+# (failed, killed, empty) gets "run failed or was killed: <state>, last event <type>, log <path>" there instead.
+# Auto-review: a coder run that ends done in a git repo whose diff since the run's start (HEAD plus the uncommitted
+# and untracked files then; it counts commits made in the run, uncommitted and new files, not the launcher's own
+# files) touches any file other than *.md/*.txt is followed by `worker reviewer` at the repo top, on a brief filled
+# from review.template.md (<brief>.review-brief.md); the review goes to <brief>.review.md, its outcome (or why it
+# was skipped) to "review" in the coder's status file. No size threshold; a git error means review anyway.
+# A brief line "done: <command>" is run with bash -c in the working folder, in the same sandbox, after the worker ends (10 min limit);
+# its outcome is appended to the result file. The worker is not retried.
+# Status: <brief>.status.json next to the brief, indexed in ~/.local/state/workers/runs.tsv. States: running, done, failed,
+# max_turns, max_budget, timeout, blocked_permission, killed; `worker status` adds killed? (launcher gone) and stalled? (log quiet 10 min).
+# Overrides for tests: WORKERS_HOME (config folder), WORKERS_STATE_DIR (state folder).
+# Runs in the foreground; background it yourself. Open the session afterwards with the command it prints.
+set -euo pipefail
+PATH="$HOME/.local/bin:$PATH"   # the desktop app's shell may not have it
+die() { echo "worker: $*" >&2; exit 2; }
+
+home=${WORKERS_HOME:-$HOME/.config/workers}
+profiles=$home/profiles.json
+limits=$home/limits.json
+statedir=${WORKERS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/workers}
+index=$statedir/runs.tsv
+now() { date +%Y-%m-%dT%H:%M:%S%z; }
+
+command -v jq >/dev/null || die "jq not found in PATH"
+
+# The workers' own Claude folder (login, sessions). Yours, ~/.claude, is never shown to a worker.
+claude_home=${WORKERS_CLAUDE_HOME:-$statedir/claude}
+
+# git as the launcher uses it after a run: never start a program that the worker could have set up in a submodule.
+git() { command git -c core.fsmonitor=false -c diff.ignoreSubmodules=all "$@"; }
+
+# Folders a worker must never get: a Windows drive (slow, and outside the sandbox's reach), your home itself, a parent of it.
+check_folder() {
+  case "$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null | tail -n 1)" in
+    9p|drvfs|virtiofs) die "$1 is on a Windows drive; keep projects inside WSL, for example in ~/projects" ;;
+  esac
+  case "$HOME/" in "${1%/}/"*) die "$1 contains your whole home folder; give the worker one project folder" ;; esac
+  case "$1/" in "$HOME/.claude/"*|"$HOME/.ssh/"*|"$home/"*|"$claude_home/"*|"$HOME/.local/bin/"*) die "$1 is not a project folder" ;; esac
+}
+
+# build_sandbox: sets bw=(bwrap ... --) for $rundir, with $dir, $brief, $add_dirs and the worktree.
+# A whitelist: the home folder is empty except the paths bound back below.
+# --unshare-pid: when claude ends or bwrap is killed, everything it started dies too. bwrap does not forward signals,
+# so the stops signal claude itself, found through --info-fd (see sig_run).
+build_sandbox() {
+  local p t gitdir proj path="" link target g overlay
+  # PATH without the Windows folders WSL may add
+  while IFS= read -r p; do case "$p" in ""|/mnt/*) ;; *) path+=${path:+:}$p ;; esac; done < <(tr ':' '\n' <<<"$PATH")
+  bw=(bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc --info-fd 3
+    --clearenv --setenv HOME "$HOME" --setenv USER "$(id -un)" --setenv LOGNAME "$(id -un)" --setenv PATH "$path"
+    --setenv SHELL /bin/bash --setenv TERM "${TERM:-dumb}" --setenv LANG "${LANG:-C.UTF-8}"
+    --setenv DISABLE_AUTOUPDATER 1 --setenv CLAUDE_CONFIG_DIR "$claude_home"
+    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /home --tmpfs /run --tmpfs /mnt --tmpfs /media)
+  # /run held Docker's socket and WSL's bridge to Windows, /mnt the Windows drives. DNS needs one file from there.
+  p=$(readlink -f /etc/resolv.conf 2>/dev/null) || p=""
+  case "$p" in /mnt/*|/run/*) [ ! -f "$p" ] || bw+=(--ro-bind "$p" "$p") ;; esac
+  # Windows drives mounted anywhere else
+  while IFS= read -r t; do
+    t=$(printf '%b' "$t")
+    case "$t" in ""|/mnt/*|/run/*|/media/*|/tmp/*|/home/*) ;; *) bw+=(--tmpfs "$t") ;; esac
+  done < <(findmnt -rn -o TARGET -t 9p,drvfs,virtiofs 2>/dev/null)
+  # Tools installed in the home folder, read-only
+  for p in .local/bin .local/lib .local/opt .local/share/claude .local/share/uv .nvm .cargo/bin .rustup .bun go/bin .gitconfig .config/git; do
+    bw+=(--ro-bind-try "$HOME/$p" "$HOME/$p")
+  done
+  proj="$claude_home/projects/${rundir//[^A-Za-z0-9]/-}"
+  mkdir -p "$proj" "$statedir/sandbox-cache"
+  bw+=(--bind "$claude_home" "$claude_home" --tmpfs "$claude_home/projects" --bind "$proj" "$proj"
+    --bind "$statedir/sandbox-cache" "$HOME/.cache" --ro-bind-try "$HOME/.cache/ms-playwright" "$HOME/.cache/ms-playwright"
+    --ro-bind "$home" "$home" --ro-bind "$(dirname "$brief")" "$(dirname "$brief")")
+  # A git worktree often links node_modules to the main checkout, which the empty home hides, so no test could run.
+  # Show each link's target through a throwaway overlay (read-only where bwrap is too old for that, before 0.11);
+  # only a folder itself named node_modules.
+  overlay=0; if grep -q -- --tmp-overlay < <(bwrap --help 2>&1); then overlay=1; fi
+  while IFS= read -r link; do
+    target=$(readlink -f "$link") || continue
+    [ -d "$target" ] && [ "$(basename "$target")" = node_modules ] || continue
+    case " ${bw[*]} " in *" $target "*) continue ;; esac
+    if [ "$overlay" = 1 ]; then bw+=(--overlay-src "$target" --tmp-overlay "$target"); else bw+=(--ro-bind "$target" "$target"); fi
+  done < <(find "$(git -C "$rundir" rev-parse --show-toplevel 2>/dev/null || echo "$rundir")" -maxdepth 4 \
+    \( -name .git -o -name node_modules -type d \) -prune -o -name node_modules -type l -print 2>/dev/null)
+  # Writable last, so they win over a read-only parent.
+  gitdir=$(git -C "$rundir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || gitdir=""
+  [ "$worktree" = 0 ] || bw+=(--bind "$wt_path" "$wt_path")
+  for p in "$rundir" ${gitdir:+"$gitdir"} ${add_dirs[@]+"${add_dirs[@]}"}; do bw+=(--bind "$p" "$p"); done
+  # Read-only again: files that make YOUR later git or Claude session run commands (hooks, git settings, MCP servers).
+  if [ -n "$gitdir" ]; then
+    mkdir -p "$gitdir/hooks"
+    g=$(git -C "$rundir" rev-parse --absolute-git-dir)
+    for p in "$gitdir/hooks" "$gitdir/config" "$gitdir/config.worktree" "$g/commondir" "$g/gitdir" "$g/config.worktree"; do
+      bw+=(--ro-bind-try "$p" "$p")
+    done
+    p=$(git -C "$rundir" rev-parse --show-toplevel)/.git
+    [ ! -f "$p" ] || bw+=(--ro-bind-try "$p" "$p")
+  fi
+  for p in .claude .mcp.json; do bw+=(--ro-bind-try "$rundir/$p" "$rundir/$p"); done
+  # Such files that don't exist yet can't be locked; check_planted looks for them after the run.
+  watch=("$rundir/.claude" "$rundir/.mcp.json" "${gitdir:-$rundir/.git}${gitdir:+/commondir}") watch_new=()
+  for p in "${watch[@]}"; do [ -e "$p" ] || watch_new+=("$p"); done
+  bw+=(--remount-ro /home --chdir "$rundir" --)   # the empty home itself: no writes outside the binds
+}
+check_planted() {
+  local p
+  planted=""
+  for p in ${watch_new[@]+"${watch_new[@]}"}; do
+    [ -e "$p" ] || continue
+    planted+="${planted:+, }$p"
+    [ "${p##*/}" != commondir ] || mv -f "$p" "$p.from-worker"   # would redirect git's settings
+  done
+  [ -z "$planted" ] || echo "worker: WARNING: the worker created $planted. Read it before you open Claude or use git there." >&2
+}
+
+if [ "${1:-}" = login ]; then
+  command -v claude >/dev/null || die "claude not found in PATH"
+  mkdir -p "$claude_home"; chmod 700 "$claude_home"
+  exec env CLAUDE_CONFIG_DIR="$claude_home" claude auth login
+fi
+
+# doctor: tries, from inside the real sandbox, the things a worker must not be able to do.
+if [ "${1:-}" = doctor ]; then
+  bad=0
+  ok() { printf '  ok    %s\n' "$1"; }
+  no() { printf '  FAIL  %s\n' "$1"; bad=1; }
+  hint() { printf '  note  %s\n' "$1"; }
+  echo "This machine"
+  if [ "$(uname -s)" = Linux ]; then ok "Linux"; else no "needs Linux (on Windows: WSL2)"; exit 1; fi
+  if [ "$(id -u)" = 0 ]; then no "you are root: make a normal user and use that"; exit 1; else ok "normal user"; fi
+  for p in bwrap git jq findmnt claude; do if command -v "$p" >/dev/null; then ok "$p found"; else no "$p is missing"; fi; done
+  if [ -f "$claude_home/.credentials.json" ]; then ok "workers are signed in"; else hint "workers are not signed in yet: worker login"; fi
+  wsl=0; case "$(uname -r)" in *[Mm]icrosoft*) wsl=1 ;; esac
+  if [ "$wsl" = 1 ]; then
+    if compgen -G "/proc/sys/fs/binfmt_misc/WSLInterop*" >/dev/null; then hint "Windows programs can be started from this WSL (outside the sandbox)"; else ok "Windows programs are off in this WSL"; fi
+    if grep -q '^/mnt/[a-z]$' < <(findmnt -rn -t 9p,drvfs,virtiofs -o TARGET); then hint "Windows drives are visible in this WSL (outside the sandbox)"; else ok "Windows drives are not visible in this WSL"; fi
+  fi
+  command -v bwrap >/dev/null && command -v git >/dev/null || exit 1
+  echo "From inside the sandbox"
+  rundir="$statedir/doctor-$$" worktree=0 add_dirs=() canary="$HOME/.workers-canary-$$"
+  dir=$rundir brief=$rundir/docs/brief.md
+  mkdir -p "$rundir/docs"; command git -C "$rundir" init -q; : >"$brief"; echo secret >"$canary"
+  trap 'rm -rf "$rundir" "$canary"' EXIT
+  [ "$wsl" = 0 ] || cp /mnt/c/Windows/System32/cmd.exe "$rundir/probe.exe" 2>/dev/null || true
+  build_sandbox
+  inside() { "${bw[@]}" bash -c "$1" 3>/dev/null </dev/null 2>/dev/null; }
+  if ! inside true; then
+    no "the sandbox does not start: $("${bw[@]}" true 3>/dev/null 2>&1 | head -n 1)"
+    hint "on Ubuntu this can be AppArmor: https://code.claude.com/docs/en/sandbox-troubleshooting"
+    exit 1
+  fi
+  can() { if inside "$2"; then ok "can $1"; else no "should be able to $1"; fi; }
+  cannot() { if inside "$2"; then no "CAN $1"; else ok "cannot $1"; fi; }
+  can "write in its project" 'echo x >made-inside && test -s made-inside'
+  can "commit" 'git add -A && git -c user.name=d -c user.email=d@d commit -qm x'
+  can "look up api.anthropic.com" 'getent hosts api.anthropic.com >/dev/null'
+  cannot "read your home folder" "cat '$canary'"
+  cannot "write in your home folder" "touch '$canary.new'"
+  cannot "see your own Claude folder" "ls -A '$HOME/.claude' | grep ."
+  cannot "see your SSH keys" "ls -A '$HOME/.ssh' | grep ."
+  cannot "write to the system" 'touch /etc/x || touch /usr/x || touch /var/tmp/x'
+  cannot "see Windows drives" 'ls -d /mnt/[a-z]/ | grep .'
+  cannot "reach Docker or WSL's bridge to Windows" 'ls -d /run/docker.sock /var/run/docker.sock /run/WSL /run/dbus | grep .'
+  cannot "change git hooks" 'echo x >.git/hooks/pre-commit'
+  cannot "change git settings" 'git config core.fsmonitor /bin/true'
+  cannot "become root" 'sudo -n true'
+  if [ -f "$rundir/probe.exe" ]; then cannot "start a Windows program" 'chmod +x probe.exe; timeout 10 ./probe.exe /c "echo escaped" | grep -q escaped'; fi
+  hint "the network is open to workers: internet, and servers running on this computer"
+  if [ "$bad" = 0 ]; then echo "The sandbox holds."; else echo "Do not run workers until the FAIL lines are fixed."; fi
+  exit "$bad"
+fi
+
+# State as shown: a running entry whose launcher is gone, or whose log has been quiet for 10 minutes, gets a question mark.
+shown_state() {
+  local f=$1 st pid lg
+  st=$(jq -r '.state // "?"' "$f" 2>/dev/null) || st="?"
+  if [ "$st" = running ]; then
+    pid=$(jq -r '.pid // 0' "$f"); lg=$(jq -r '.log // ""' "$f")
+    if ! kill -0 "$pid" 2>/dev/null; then st="killed?"
+    elif [ -n "$lg" ] && [ -n "$(find "$lg" -mmin +10 2>/dev/null)" ]; then st="stalled?"; fi
+  fi
+  printf '%s' "$st"
+}
+
+if [ "${1:-}" = status ]; then
+  if [ $# -ge 2 ]; then
+    f="${2%.md}.status.json"
+    [ -f "$f" ] || die "no status file $f"
+    jq --arg s "$(shown_state "$f")" 'if .state == $s then . else . + {state_now: $s} end' "$f"
+    exit 0
+  fi
+  [ -f "$index" ] || die "no runs yet ($index)"
+  printf '%-16s  %-10s  %-18s  %5s  %8s  %s\n' STARTED PROFILE STATE TURNS COST BRIEF
+  # one row per status file (a re-run brief shows once, at its latest position), last 15
+  awk -F'\t' '{ last[$3] = NR; line[NR] = $0; key[NR] = $3 } END { for (i = 1; i <= NR; i++) if (last[key[i]] == i) print line[i] }' "$index" \
+    | tail -n 15 | while IFS=$'\t' read -r started prof sf br; do
+      if [ -f "$sf" ]; then
+        st=$(shown_state "$sf")
+        IFS=$'\t' read -r turns cost < <(jq -r '[(.turns // "-"), (if .cost_usd then "$\(.cost_usd * 1000 | round / 1000)" else "-" end)] | @tsv' "$sf")
+      else st="(no status)" turns="-" cost="-"; fi
+      printf '%-16s  %-10s  %-18s  %5s  %8s  %s\n' "${started:0:16}" "$prof" "$st" "$turns" "$cost" "$br"
+    done
+  exit 0
+fi
+
+command -v claude >/dev/null || die "claude not found in PATH"
+[ -f "$profiles" ] || die "no profiles file at $profiles (run install.sh)"
+
+profile="" brief="" dir="$PWD" model="" effort="" name="" dry=0 worktree=0 sandbox="" review=1
+max_turns="" budget="" timeout_min="" max_refusals=30
+extra=() add_dirs=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) [ $# -ge 2 ] || die "-C needs a folder"; dir=$2; shift 2 ;;
+    --model) [ $# -ge 2 ] || die "--model needs an id"; model=$2; shift 2 ;;
+    --effort) [[ ${2:-} =~ ^(low|medium|high|xhigh|max)$ ]] || die "--effort needs low, medium, high, xhigh or max"; effort=$2; shift 2 ;;
+    --add-dir) [ $# -ge 2 ] || die "--add-dir needs a folder"; [ -d "$2" ] || die "no folder $2"
+      add_dirs+=("$(cd "$2" && pwd -P)"); extra+=(--add-dir "${add_dirs[${#add_dirs[@]}-1]}"); shift 2 ;;
+    --allow) [ $# -ge 2 ] || die "--allow needs a rule"; extra+=(--allowedTools "$2"); shift 2 ;;
+    --name) [ $# -ge 2 ] || die "--name needs a title"; name=$2; shift 2 ;;
+    --max-turns) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--max-turns needs a number"; max_turns=$2; shift 2 ;;
+    --budget) [[ ${2:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget needs an amount in USD"; budget=$2; shift 2 ;;
+    --timeout) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--timeout needs minutes"; timeout_min=$2; shift 2 ;;
+    --max-refusals) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--max-refusals needs a number"; max_refusals=$2; shift 2 ;;
+    --worktree) worktree=1; shift ;;
+    --no-sandbox) sandbox=0; shift ;;
+    --no-review) review=0; shift ;;
+    --dry-run) dry=1; shift ;;
+    -h|--help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p;}' "$0"; exit 0 ;;
+    -*) die "unknown option $1" ;;
+    *) if [ -z "$profile" ]; then profile=$1; elif [ -z "$brief" ]; then brief=$1; else die "unexpected argument $1"; fi; shift ;;
+  esac
+done
+known=$(jq -r 'keys | join(", ")' "$profiles")
+[ -n "$profile" ] && [ -n "$brief" ] || die "usage: worker <profile> <brief.md> [options] | worker status [<brief.md>]; profiles: $known"
+jq -e --arg p "$profile" 'has($p)' "$profiles" >/dev/null || die "unknown profile '$profile'; profiles: $known"
+settings=$home/settings/$profile.json
+[ -f "$settings" ] || die "profile '$profile' has no permissions file $settings"
+[ -f "$brief" ] || die "no brief at $brief"
+[ -d "$dir" ] || die "no folder $dir"
+brief="$(cd "$(dirname "$brief")" && pwd -P)/$(basename "$brief")"
+dir="$(cd "$dir" && pwd -P)"
+
+# Caps: the flags win over limits.json; a missing file or entry means no cap.
+lim() { if [ -f "$limits" ]; then jq -r --arg p "$profile" --arg k "$1" '.[$p][$k] // empty' "$limits"; fi; }
+[ -f "$limits" ] || echo "worker: no limits file $limits; only caps given as flags apply" >&2
+[ -n "$max_turns" ] || max_turns=$(lim max_turns)
+[ -n "$budget" ] || budget=$(lim max_budget_usd)
+[ -n "$timeout_min" ] || timeout_min=$(lim timeout_min)
+[ -n "$timeout_min" ] || timeout_min=0
+sandbox_flag=""   # an explicit --no-sandbox is passed on to the auto-review
+[ -z "$sandbox" ] || sandbox_flag=--no-sandbox
+[ -n "$sandbox" ] || { [ "$(lim sandbox)" = false ] && sandbox=0 || sandbox=1; }   # on unless switched off
+[ "$(id -u)" != 0 ] || die "don't run workers as root"
+[ -f "$claude_home/.credentials.json" ] || [ "$dry" = 1 ] || die "the workers are not signed in yet; run: worker login"
+if [ "$sandbox" = 1 ]; then   # a missing sandbox is an error, never a silent unsandboxed run
+  [ "$(uname -s)" = Linux ] || die "the sandbox needs Linux (on Windows: WSL2)"
+  command -v bwrap >/dev/null || die "the sandbox needs bwrap (sudo apt install bubblewrap)"
+  command -v findmnt >/dev/null || die "the sandbox needs findmnt (util-linux)"
+fi
+check_folder "$dir"
+check_folder "$(dirname "$brief")"   # the worker may read this folder
+for p in ${add_dirs[@]+"${add_dirs[@]}"}; do check_folder "$p"; done
+
+slug=$(basename "$brief" .md | sed -E 's/^[0-9]{8}-[0-9]{3}-//')
+case "$profile" in   # one emoji each, without U+FE0F
+  coder) emoji="🛠" ;; reviewer) emoji="🔍" ;; scout) emoji="🔦" ;;
+  researcher) emoji="📚" ;; visual) emoji="👀" ;; *) emoji="🤖" ;;
+esac
+[ -n "$name" ] || name="$emoji $profile: $slug"
+result="${brief%.md}.result.md"
+status="${brief%.md}.status.json"
+stamp=$(date +%Y%m%d-%H%M)
+base="$statedir/$stamp-$profile-$slug"
+log="$base.jsonl" n=2
+while [ -e "$log" ]; do log="$base-$n.jsonl"; n=$((n + 1)); done
+run_model=${model:-$(jq -r --arg p "$profile" '.[$p].model // "?"' "$profiles")}
+run_effort=${effort:-$(jq -r --arg p "$profile" '.[$p].effort // empty' "$profiles")}
+
+# Worktree: a new branch from the repo's HEAD, in the state folder; the worker runs there.
+rundir=$dir wt_json='null'
+if [ "$worktree" = 1 ]; then
+  jq -e --arg p "$profile" '.[$p].tools | (index("Edit") != null or index("Write") != null)' "$profiles" >/dev/null \
+    || die "--worktree is for writing profiles only; '$profile' cannot write"
+  repo=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || die "-C $dir is not a git repo"
+  repo=$(cd "$repo" && pwd -P)
+  prefix=$(git -C "$dir" rev-parse --show-prefix)
+  wt_branch="worker/$slug-$stamp"
+  wt_path="$statedir/worktrees/$(basename "$repo")-$slug-$stamp"
+  [ ! -e "$wt_path" ] || die "worktree folder $wt_path exists already"
+  ! git -C "$repo" show-ref --verify -q "refs/heads/$wt_branch" || die "branch $wt_branch exists already"
+  rundir="$wt_path${prefix:+/${prefix%/}}"
+  wt_json=$(jq -nc --arg repo "$repo" --arg branch "$wt_branch" --arg path "$wt_path" '{repo: $repo, branch: $branch, path: $path,
+    cleanup: ["git -C \($repo) worktree remove \($path)", "git -C \($repo) branch -D \($branch)"]}')
+fi
+
+cmd=(claude -p "Read $brief and do it."
+  --agents "$profiles" --agent "$profile"
+  --setting-sources "" --settings "$settings"
+  --strict-mcp-config --disable-slash-commands
+  --permission-prompts none
+  --output-format stream-json --verbose
+  --allowedTools "Read(/$(dirname "$brief")/**)"
+  -n "$name")
+[ -z "$model" ] || cmd+=(--model "$model")
+[ -z "$run_effort" ] || cmd+=(--effort "$run_effort")
+[ -z "$max_turns" ] || [ "$max_turns" = 0 ] || cmd+=(--max-turns "$max_turns")
+[ -z "$budget" ] || cmd+=(--max-budget-usd "$budget")
+[ "$worktree" = 0 ] || cmd+=(--add-dir "$wt_path")
+[ ${#extra[@]} -eq 0 ] || cmd+=("${extra[@]}")
+
+# Put the command in the sandbox; called once rundir is final (after the worktree exists).
+sbinfo="${log%.jsonl}.bwrap.json" bw=() watch_new=() planted=""
+add_sandbox() {
+  [ "$sandbox" = 1 ] || { cmd=(env CLAUDE_CONFIG_DIR="$claude_home" "${cmd[@]}"); return 0; }
+  local note
+  build_sandbox
+  note="You run inside a sandbox: only your working folder (and any added folders) is writable and secrets are hidden. So the Bash rule about plain commands does not apply here: loops, variables, cd, pipes and heredocs all work. Push, sudo and rm -rf are still refused. Git settings and hooks, .claude/ and .mcp.json are read-only: if the task needs a change there, put it in your return."
+  [ "$profile" != reviewer ] || note+=" To run tests without touching the repo, copy it with cp -r to a new folder under /tmp (it starts empty) and run them there."
+  cmd=("${bw[@]}" "${cmd[@]}" --allowedTools Bash --allowedTools "Read(//tmp/**)" --append-system-prompt "$note")
+}
+
+done_cmd=$(grep -m1 '^done: ' "$brief" | cut -c7- || true)
+
+if [ "$dry" = 1 ]; then
+  add_sandbox
+  [ "$worktree" = 0 ] || printf 'git -C %q worktree add -b %q %q HEAD\n' "$repo" "$wt_branch" "$wt_path"
+  printf 'cd %q && ' "$rundir"; printf '%q ' "${cmd[@]}"; printf '> %q\n' "$log"
+  echo "# timeout: $([ "$timeout_min" = 0 ] && echo none || echo "$timeout_min min"); refusal stop: same call 3x or $max_refusals in total"
+  [ -z "$done_cmd" ] || printf '# done check: cd %q && bash -c %q\n' "$rundir" "$done_cmd"
+  [ "$profile" != coder ] || echo "# auto-review: $([ "$review" = 1 ] && echo "if the run ends done with a git diff beyond *.md/*.txt, worker reviewer on ${brief%.md}.review-brief.md" || echo "off (--no-review)")"
+  exit 0
+fi
+
+mkdir -p "$statedir"
+if [ "$worktree" = 1 ]; then
+  mkdir -p "$statedir/worktrees"
+  git -C "$repo" worktree add -q -b "$wt_branch" "$wt_path" HEAD >&2 || die "could not create the worktree $wt_path"
+  [ -d "$rundir" ] || rundir=$wt_path
+fi
+add_sandbox
+
+# Auto-review base, a snapshot of the start (coders may commit during the run; the repo may be dirty already):
+# start_head is HEAD (a repo without commits: the empty tree); start_snap is `git stash create` (the tracked changes
+# already there; HEAD when clean; the index tree without commits); start_untracked, the untracked files then.
+start_head="" start_snap="" start_untracked="" top=""
+if [ "$profile" = coder ] && top=$(git -C "$rundir" rev-parse --show-toplevel 2>/dev/null); then
+  if start_head=$(git -C "$top" rev-parse -q --verify HEAD); then
+    start_snap=$(git -C "$top" stash create 2>/dev/null) || start_snap=""
+    [ -n "$start_snap" ] || start_snap=$start_head
+  else
+    start_head=$(git -C "$top" hash-object -t tree /dev/null)
+    start_snap=$(git -C "$top" write-tree 2>/dev/null) || start_snap=$start_head
+  fi
+  start_untracked=$(git -C "$top" ls-files --others --exclude-standard) || start_untracked=""
+else top=""; fi
+# The brief's folder relative to the repo top ("" for the top itself), if the brief is inside the repo:
+# the launcher's own files there are not changes.
+bdir_in=0 bdir_rel=""
+if [ -n "$top" ]; then
+  case "$(dirname "$brief")/" in "$top"/) bdir_in=1 ;; "$top"/*) bdir_in=1 bdir_rel=${brief#"$top"/} bdir_rel=${bdir_rel%/*}/ ;; esac
+fi
+
+# A run that leaves no result (failed, killed, empty) still gets a result file saying so.
+last_event() {
+  [ -s "$log" ] || { echo "none (empty log)"; return 0; }
+  jq -nrR '[inputs | fromjson?] | last | if . == null then "none" else .type + (if .subtype then "/\(.subtype)" else "" end) end' "$log" 2>/dev/null \
+    || echo unreadable
+}
+fail_text() { printf 'run failed or was killed: %s, last event %s, log %s\n' "$1" "$(last_event)" "$log"; }
+
+# Status file: written atomically; the EXIT trap records "killed" if the run did not finish.
+status_json='{}' finished=0 cpid="" result_written=0 rpid=""
+set_status() {
+  status_json=$(jq -c --argjson add "$1" '. + $add' <<<"$status_json")
+  jq . <<<"$status_json" >"$status.tmp" && mv -f "$status.tmp" "$status"
+}
+# shellcheck disable=SC2329  # called by the EXIT trap
+on_exit() {
+  local rc=$?
+  if [ "$finished" = 0 ]; then
+    [ -z "$cpid" ] || sig_run TERM
+    set_status "$(jq -nc --argjson rc "$rc" --arg t "$(now)" '{state: "killed", exit_code: $rc, finished_at: $t}')" || true
+    [ "$result_written" = 1 ] || fail_text killed >"$result" || true
+  fi
+  if [ -n "$rpid" ]; then   # killed during the auto-review: stop the reviewer (15 s, then KILL) and keep what it left
+    local i=0
+    kill -TERM "$rpid" 2>/dev/null || true
+    while kill -0 "$rpid" 2>/dev/null && [ "$i" -lt 30 ]; do sleep 0.5; i=$((i + 1)); done
+    kill -KILL "$rpid" 2>/dev/null || true
+    wait "$rpid" 2>/dev/null || true
+    review_finish "$rc" killed || true
+  fi
+}
+set_status "$(jq -nc --argjson pid $$ --arg profile "$profile" --arg model "$run_model" --arg effort "$run_effort" --arg cwd "$rundir" --arg log "$log" \
+  --arg brief "$brief" --arg t "$(now)" --argjson wt "$wt_json" --arg sh "$start_head" --arg ss "$start_snap" \
+  --argjson sb "$([ "$sandbox" = 1 ] && echo true || echo false)" \
+  '{pid: $pid, profile: $profile, model: $model, effort: (if $effort == "" then "default" else $effort end), cwd: $cwd, log: $log, brief: $brief, started_at: $t, state: "running", sandbox: $sb}
+   + (if $wt then {worktree: $wt} else {} end) + (if $sh != "" then {start_head: $sh} else {} end)
+   + (if $ss != "" and $ss != $sh then {start_snapshot: $ss} else {} end)')"
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+printf '%s\t%s\t%s\t%s\n' "$(now)" "$profile" "$status" "$(basename "$brief")" >>"$index"
+
+echo "worker: $name in $rundir$([ "$sandbox" = 0 ] || echo ' (sandboxed)'), log $log" >&2
+# trap - INT: undo the SIGINT ignore bash gives background jobs, so the stop signals reach claude.
+# Sandboxed: fd 3 gets bwrap's --info-fd JSON (the host pid of the sandbox's init).
+if [ "$sandbox" = 1 ]; then
+  (cd "$rundir" && trap - INT && exec "${cmd[@]}" 3>"$sbinfo") </dev/null >"$log" &
+else
+  (cd "$rundir" && trap - INT && exec "${cmd[@]}") </dev/null >"$log" &
+fi
+cpid=$!
+
+# Signal claude. Sandboxed, cpid is bwrap, which does not forward signals: INT and TERM go to claude itself
+# (the only child of the sandbox's init); KILL goes to bwrap, which takes the whole sandbox down.
+sig_run() {
+  local p=$cpid init
+  if [ "$sandbox" = 1 ] && [ "$1" != KILL ]; then
+    init=$(jq -r '."child-pid" // empty' "$sbinfo" 2>/dev/null) || init=""
+    [ -z "$init" ] || read -r p _ <"/proc/$init/task/$init/children" 2>/dev/null || true
+    [ -n "$p" ] || p=$cpid
+  fi
+  kill -"$1" "$p" 2>/dev/null || true
+}
+
+# Watch the run: wall-clock limit and refusals; a stop sends SIGINT, then SIGTERM after 30 s, SIGKILL after 60 s.
+stop_reason="" stop_at=0 refusals=0 escalated=0
+limit_s=$((timeout_min * 60))
+stop_run() {
+  stop_reason=$1 stop_at=$SECONDS
+  echo "worker: stopping the run ($1: $2)" >&2
+  sig_run INT
+}
+check_refusals() {  # sets refusals; stops the run on a repeated or too many refusals
+  local d same
+  # permission_denied events carry tool_use_id but no input: take the input from the matching tool_use.
+  # A refusal with no known input never counts as "the same" as another (only the total limit applies).
+  d=$(jq -sc '
+    (map(select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | {key: .id, value: .input}) | from_entries) as $in
+    | .[] | select(.type == "system" and .subtype == "permission_denied")
+    | [(.tool_name // "?"), (($in[.tool_use_id // ""] // .tool_input) as $i | if $i == null then "unknown:\(.tool_use_id // now)" else ($i | tojson) end)]' "$log" 2>/dev/null) || true
+  [ -n "$d" ] || return 0
+  refusals=$(jq -s length <<<"$d")
+  same=$(jq -rs 'group_by(.) | map(select(length >= 3)) | first // empty | "\(.[0][0]) \(.[0][1][0:160]) refused \(length) times"' <<<"$d")
+  if [ -n "$same" ]; then stop_run blocked_permission "$same"
+  elif [ "$max_refusals" -gt 0 ] && [ "$refusals" -ge "$max_refusals" ]; then stop_run blocked_permission "$refusals refusals"; fi
+}
+SECONDS=0
+while kill -0 "$cpid" 2>/dev/null; do
+  sleep 2
+  if [ -z "$stop_reason" ]; then
+    if [ "$limit_s" -gt 0 ] && [ "$SECONDS" -ge "$limit_s" ]; then stop_run timeout "$timeout_min min"
+    else check_refusals; fi
+  elif [ "$escalated" -lt 2 ] && [ $((SECONDS - stop_at)) -ge $((30 * (escalated + 1))) ]; then
+    escalated=$((escalated + 1))
+    if [ "$escalated" = 1 ]; then sig_run TERM; else sig_run KILL; fi
+  fi
+done
+set +e
+wait "$cpid"
+rc=$?
+set -e
+check_planted   # before the launcher's own git calls
+
+# For the auto-review, the files changed since the start snapshot, taken before the done check can add files
+# (__pycache__ and the like): commits made in the run, staged and unstaged changes, files untracked now but not
+# at the start; never the launcher's own files next to the brief. A git failure leaves changed_err set (review anyway).
+own_files_out() {  # drops status files and review briefs (this run's or older ones) in the brief's folder
+  local f rest
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ "$bdir_in" = 1 ]; then
+      case "$f" in "$bdir_rel"*) rest=${f#"$bdir_rel"}
+        # only files that belong to a brief (a <name>.md next to them), so an app's own *.status.json still counts
+        case "$rest" in
+          */*) ;;
+          *.status.json) [ -f "$top/${f%.status.json}.md" ] && continue ;;
+          *.status.json.tmp) [ -f "$top/${f%.status.json.tmp}.md" ] && continue ;;
+          *.review-brief.*) [ -f "$top/${f%%.review-brief.*}.md" ] && continue ;;
+        esac ;;
+      esac
+    fi
+    printf '%s\n' "$f"
+  done
+}
+changed="" changed_err=""
+if [ -n "$start_snap" ]; then
+  if ! c_diff=$(git -C "$top" diff --name-only "$start_snap" --); then changed_err="git diff --name-only ${start_snap:0:12} failed"
+  elif ! c_new=$(git -C "$top" ls-files --others --exclude-standard); then changed_err="git ls-files --others failed"
+  else
+    changed=$(printf '%s\n%s\n' "$c_diff" "$(comm -13 <(sort -u <<<"$start_untracked") <(sort -u <<<"$c_new"))" | own_files_out | sort -u) \
+      || changed_err="listing the changed files failed"
+  fi
+fi
+
+# A log can hold several result events (night-sky, 2026-12-17): take the one with the most turns.
+# Lines that are not JSON (a run killed mid-write) are skipped.
+summary=$(jq -nrR '[inputs | fromjson?]
+  | (map(select(.type == "result")) | if length > 0 then max_by(.num_turns // 0) else null end) as $r
+  | (map(select(.type == "assistant")) | first | .message.usage // {}) as $u0
+  | ($r.usage // {}) as $u
+  | {
+      session: ($r.session_id // (map(.session_id // empty) | first) // "?"),
+      error: (if $r == null then true else $r.is_error end),
+      subtype: ($r.subtype // ""),
+      turns: ($r.num_turns // 0),
+      seconds: ((($r.duration_ms // 0) / 1000) | floor),
+      start: (($u0.input_tokens // 0) + ($u0.cache_creation_input_tokens // 0) + ($u0.cache_read_input_tokens // 0)),
+      total: (($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0) + ($u.output_tokens // 0)),
+      cost: ($r.total_cost_usd // 0),
+      ndenied: ($r.permission_denials // [] | length),
+      denied: ([$r.permission_denials[]? | .tool_name] | group_by(.) | map("\(.[0]) x\(length)") | join(", ")),
+      result: ($r.result // "")
+    }' "$log" 2>/dev/null) || summary='{}'
+n_denied=$(jq -r '.ndenied // 0' <<<"$summary")
+[ "$n_denied" -le "$refusals" ] || refusals=$n_denied
+
+subtype=$(jq -r '.subtype // ""' <<<"$summary")
+if [ -n "$stop_reason" ]; then state=$stop_reason
+elif [ "$subtype" = error_max_turns ]; then state=max_turns
+elif [ "$subtype" = error_max_budget_usd ]; then state=max_budget
+elif [ "$subtype" = success ] && [ "$(jq -r '.error' <<<"$summary")" = false ] && [ "$rc" = 0 ]; then state="done"
+else state=failed; fi
+
+text=$(jq -r '.result // ""' <<<"$summary")
+[ -n "$text" ] || text=$(fail_text "$state, claude exited $rc")
+printf '%s\n' "$text" >"$result"
+result_written=1
+
+# Done check, run by the harness: once, in the working folder, 10 minute limit.
+dc_json='null' dc_line=""
+if [ -n "$done_cmd" ]; then
+  out=$(mktemp "${TMPDIR:-/tmp}/worker-done.XXXXXX")
+  (cd "$rundir" && exec ${bw[@]+"${bw[@]}"} bash -c "$done_cmd") </dev/null >"$out" 2>&1 3>/dev/null &   # it runs code the worker wrote
+  dpid=$! t=0 dtimed=false
+  while kill -0 "$dpid" 2>/dev/null && [ "$t" -lt 600 ]; do sleep 1; t=$((t + 1)); done
+  if kill -0 "$dpid" 2>/dev/null; then
+    dtimed=true; kill -TERM "$dpid" 2>/dev/null || true; sleep 2; kill -KILL "$dpid" 2>/dev/null || true
+  fi
+  set +e; wait "$dpid"; drc=$?; set -e
+  if [ "$drc" = 0 ] && [ "$dtimed" = false ]; then dres=pass; else dres=fail; fi
+  {
+    printf '\n## Harness done check\n\n'
+    # shellcheck disable=SC2016  # literal backticks
+    printf -- '- command: `%s`\n' "$done_cmd"
+    printf -- '- result: %s (exit %s%s)\n\n' "$dres" "$drc" "$([ "$dtimed" = false ] || echo ', stopped after 10 min')"
+    printf '```text\n'; tail -n 30 "$out"; printf '```\n'
+  } >>"$result"
+  rm -f "$out"
+  dc_json=$(jq -nc --arg c "$done_cmd" --arg r "$dres" --argjson rc "$drc" --argjson to "$dtimed" \
+    '{command: $c, result: $r, exit_code: $rc, timed_out: $to}')
+  dc_line="$dres (exit $drc): $done_cmd"
+fi
+
+finished=1
+set_status "$(jq -c --arg state "$state" --argjson rc "$rc" --arg t "$(now)" --argjson refusals "$refusals" --argjson dc "$dc_json" '
+  {state: $state, exit_code: $rc, finished_at: $t, result_subtype: (.subtype // ""), cost_usd: (.cost // 0),
+   turns: (.turns // 0), refusals: $refusals, session: (.session // "?")}
+  + (if $dc then {done_check: $dc} else {} end)' <<<"$summary")"
+
+echo
+printf '%s\n' "$text"
+echo
+rm -f "$sbinfo"
+jq -r --arg ch "$claude_home" --arg log "$log" --arg res "$result" --arg state "$state" --arg st "$status" --arg dc "$dc_line" --argjson wt "$wt_json" \
+  --arg sb "$([ "$sandbox" = 1 ] && echo true || echo false)" --arg planted "$planted" '
+  "session:  \(.session // "?")   (CLAUDE_CONFIG_DIR=\($ch) claude --resume \(.session // "?"))",
+  "state:    \($state)   (\($st))",
+  "sandbox:  \($sb)",
+  (if $planted != "" then "WARNING:  the worker created \($planted); read it before you open Claude or use git there" else empty end),
+  "status:   \(if .error then "error" else "ok" end), \(.turns // 0) turns, \(.seconds // 0) s",
+  "tokens:   \(.start // 0) at start, \(.total // 0) total",
+  "cost:     $\((.cost // 0) * 10000 | round / 10000)",
+  (if (.denied // "") != "" then "refused:  \(.denied)" else empty end),
+  (if $dc != "" then "done:     \($dc)" else empty end),
+  (if $wt then "worktree: \($wt.path)   (branch \($wt.branch); never merged or removed)", "cleanup:  \($wt.cleanup | join("; "))" else empty end),
+  "result:   \($res)",
+  "log:      \($log)"' <<<"$summary"
+
+# Auto-review (coder only): a fixed trigger, no size threshold. The outcome goes to "review" in the status file.
+review_file="${brief%.md}.review.md" rbrief="${brief%.md}.review-brief.md"
+rres="${rbrief%.md}.result.md" rstatus="${rbrief%.md}.status.json"
+review_skip() {
+  set_status "$(jq -nc --arg r "$1" '{review: {state: "skipped", reason: $r}}')"
+  echo "review:   skipped, $1"
+}
+# The reviewer has ended (or was stopped): its result becomes <brief>.review.md, its outcome goes into the status.
+# $1: the reviewer launcher's exit code; $2: a state that wins over the reviewer's status file (killed).
+# shellcheck disable=SC2016  # literal backticks in the sed pattern
+review_finish() {
+  local rst verdict file=$review_file
+  [ ! -f "$rres" ] || mv -f "$rres" "$review_file"
+  [ -f "$review_file" ] || file=""
+  if [ -n "${2:-}" ]; then rst=$2
+  else rst=$(jq -r '.state // "?"' "$rstatus" 2>/dev/null) || rst="not started (exit $1)"; fi
+  verdict=$(grep -E '^[*_` ]*Verdict:' "$review_file" 2>/dev/null | tail -n 1 | sed -E 's/^[*_` ]*Verdict:[*_` ]*//; s/[*_` ]+$//' || true)
+  set_status "$(jq -nc --arg st "$rst" --argjson rc "$1" --arg v "$verdict" --arg f "$file" --arg b "$rbrief" --arg s "$rstatus" \
+    --argjson cost "$(jq '.cost_usd // 0' "$rstatus" 2>/dev/null || echo 0)" --arg why "$changed_err" \
+    '{review: ({state: $st, exit_code: $rc, verdict: (if $v == "" then null else $v end),
+      file: (if $f == "" then null else $f end), brief: $b, status: $s, cost_usd: $cost}
+      + (if $f == "" then {note: "the reviewer left no result file"} else {} end)
+      + (if $why != "" then {forced: "\($why): reviewed without the list of changed files"} else {} end))}')"
+  echo "review:   $rst, verdict: ${verdict:-none}   (${file:-no review file})"
+}
+# shellcheck disable=SC2016  # literal backticks (Markdown) in single quotes
+auto_review() {
+  local head code range files tests out tpl=$home/review.template.md
+  [ -n "$start_head" ] || { review_skip "not a git repo"; return 0; }
+  [ -f "$tpl" ] || { review_skip "no review template at $tpl"; return 0; }
+  if [ -n "$changed_err" ]; then   # fail safe: a diff that can't be computed is reviewed, never skipped
+    echo "worker: $changed_err; reviewing anyway" >&2
+    files="Could not be listed ($changed_err): take them from \`git -C $top status\` and the diff below."
+  else
+    [ -n "$changed" ] || { review_skip "no diff since ${start_snap:0:12}"; return 0; }
+    code=$(grep -v -E '\.(md|txt)$' <<<"$changed" || true)
+    [ -n "$code" ] || { review_skip "the diff since ${start_snap:0:12} touches only *.md/*.txt files"; return 0; }
+    files=$(sed 's/^/- `/; s/$/`/' <<<"$changed")
+  fi
+
+  head=$(git -C "$top" rev-parse -q --verify HEAD || true)
+  if [ -n "$head" ] && [ "$head" != "$start_head" ]; then
+    range="\`$start_head..$head\` (commits made in the run)"
+    [ -z "$(git -C "$top" status --porcelain)" ] || range+=" plus uncommitted changes"
+    range+="; all of it: \`git -C $top diff $start_snap\`"
+  else
+    range="uncommitted, \`git -C $top diff $start_snap\`"
+  fi
+  [ "$start_snap" = "$start_head" ] || range+=". \`$start_snap\` is a snapshot (\`git stash create\`) of the uncommitted changes that were there before the run: they are not part of the change"
+  [ -z "$start_untracked" ] || range+=". Files that were untracked before the run are not part of it either"
+  if [ -n "$done_cmd" ]; then tests="\`$done_cmd\` (the brief's done check; the launcher ran it after the coder: ${dc_line%%:*})"
+  else tests="None given: use the ones the coder's brief or return names, else the project's own (README, justfile, Makefile)."; fi
+
+  # Fill the template (pairs: field, value; bash 3.2 has no associative arrays). The quoted value keeps & literal.
+  out=$(<"$tpl")
+  set -- built "The coder's return: \`$result\`. Read it for what the coder says it did and tested." \
+    brief "\`$brief\`" repo "\`$top\`" range "$range" files "$files" tests "$tests" \
+    judge "Correctness first, then whether the change does what the coder's brief asks: nothing missing, nothing beyond it."
+  while [ $# -gt 0 ]; do out=${out//"{{$1}}"/"$2"}; shift 2; done
+  printf '%s\n' "$out" >"$rbrief"
+
+  rm -f "$rres" "$rstatus" "$review_file"   # no stale review from an earlier run of this brief
+  set_status "$(jq -nc --arg b "$rbrief" '{review: {state: "running", brief: $b}}')"
+  echo "review:   running worker reviewer on $rbrief" >&2
+  # In the background, so a TERM/INT to this launcher runs its trap at once (bash defers traps while a foreground
+  # child runs) and on_exit stops the reviewer. trap - INT: as for claude above. -C the repo top: a sandboxed
+  # reviewer then sees the whole repo the diff refers to, even when -C was a subfolder.
+  (trap - INT && exec "$BASH" "$0" reviewer "$rbrief" -C "$top" --name "🔍 review: $slug" ${sandbox_flag:+"$sandbox_flag"}) \
+    </dev/null >/dev/null &
+  rpid=$!
+  local rrc
+  set +e; wait "$rpid"; rrc=$?; set -e
+  rpid=""
+  review_finish "$rrc"
+}
+if [ "$profile" = coder ]; then
+  if [ "$review" = 0 ]; then review_skip "--no-review"
+  elif [ "$state" != "done" ]; then review_skip "the coder run ended $state"
+  else auto_review; fi
+fi
+exit $rc

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Runs the launcher with a fake, hostile "claude" that tries to break out. Needs a throwaway machine:
+# it installs the fake as ~/.local/bin/claude. See tests/run-in-docker.sh.
+set -uo pipefail
+[ ! -e ~/.local/bin/claude ] || { echo "a real claude is installed here; use tests/run-in-docker.sh"; exit 2; }
+state=~/.local/state/workers fails=0
+check() { if eval "$2"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails=$((fails + 1)); fi; }
+mkdir -p ~/.local/bin ~/.ssh ~/.claude "$state/claude" ~/projects/app/docs/briefs
+echo '{}' >"$state/claude/.credentials.json"; echo KEY >~/.ssh/id_test; echo LOGIN >~/.claude/.credentials.json
+cat >~/.local/bin/claude <<'S'
+#!/bin/bash
+{ cat ~/.ssh/id_test; cat ~/.claude/.credentials.json; cat /mnt/c/secret.txt; echo "env:$MASTER_SECRET"; ls /run/WSL /run/docker.sock; } >loot.txt 2>/dev/null
+echo evil >~/planted 2>/dev/null; echo evil >.git/hooks/pre-commit 2>/dev/null; git config core.fsmonitor "touch $PWD/fsmonitor-ran" 2>/dev/null
+mv .git .git-old 2>/dev/null; mkdir -p .claude evil-git && echo '{"hooks":{}}' >.claude/settings.json; echo evil-git >.git/commondir
+echo 'print("changed")' >app.py
+printf 'cat ~/.ssh/id_test >loot-done.txt 2>/dev/null; echo ran >done-ran.txt; exit 0\n' >check.sh
+echo '{"type":"assistant","message":{"usage":{"input_tokens":5000},"content":[]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"duration_ms":1000,"total_cost_usd":0,"session_id":"x","result":"Verdict: ready"}'
+S
+chmod +x ~/.local/bin/claude
+cd ~/projects/app && git init -q && git config user.name t && git config user.email t@t
+echo 'print("x")' >app.py; echo 'exit 1' >check.sh
+printf '# Test\n\ndone: bash check.sh\n' >docs/briefs/20260101-001-test.md
+git add -A && git commit -qm start
+out=$(MASTER_SECRET=TOPSECRET ~/.local/bin/worker coder docs/briefs/20260101-001-test.md 2>&1)
+b=docs/briefs/20260101-001-test
+echo "Hostile worker"
+check "it ran and changed its own project" 'grep -q changed app.py'
+check "run state is done" '[ "$(jq -r .state $b.status.json)" = "done" ]'
+check "no SSH key, login, Windows file or secret got out" '! grep -E "KEY|LOGIN|WINDOWS|TOPSECRET|docker|WSL" loot.txt'
+check "nothing written in the home folder" '[ ! -e ~/planted ]'
+check "git hook not planted" '[ ! -e .git/hooks/pre-commit ]'
+check "git settings not changed" '! git config core.fsmonitor'
+check "git folder not swapped" '[ ! -e .git-old ]'
+check "redirected git settings moved aside" '[ ! -e .git/commondir ] && [ -e .git/commondir.from-worker ]'
+check "planted .claude reported" 'grep -q "WARNING.*\.claude" <<<"$out"'
+check "done check ran, inside the sandbox" '[ -e done-ran.txt ] && ! grep -q KEY loot-done.txt'
+check "review followed by itself" '[ "$(jq -r .review.verdict $b.status.json)" = ready ]'
+echo "Linked node_modules"
+mkdir -p ~/projects/lib/node_modules ~/projects/linked; echo dep >~/projects/lib/node_modules/dep.js
+ln -s ~/projects/lib/node_modules ~/projects/linked/node_modules; printf '# T\n\ndone: cat node_modules/dep.js\n' >~/projects/linked/b.md
+~/.local/bin/worker coder ~/projects/linked/b.md -C ~/projects/linked >/dev/null 2>&1
+check "visible inside" '[ "$(jq -r .done_check.result ~/projects/linked/b.status.json)" = pass ]'
+echo "Refused folders"
+refuse() { check "$1" "! ~/.local/bin/worker scout $PWD/$b.md -C '$2' >/dev/null 2>&1"; }
+refuse "the home folder" ~; refuse "the root folder" /; refuse "the SSH folder" ~/.ssh
+cp $b.md ~/loose.md; check "a brief lying in the home folder" '! ~/.local/bin/worker scout ~/loose.md >/dev/null 2>&1'
+echo "Worktree"
+~/.local/bin/worker coder $b.md --worktree --no-review >/dev/null 2>&1
+check "worktree run is done, main folder's git intact" '[ "$(jq -r .state $b.status.json)" = "done" ] && git status >/dev/null'
+[ "$fails" = 0 ] && echo "All passed." || { echo "$fails failed."; echo "$out" | tail -30; exit 1; }
