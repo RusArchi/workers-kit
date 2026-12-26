@@ -146,6 +146,7 @@ After a Windows or WSL update, run `worker doctor` again. It tries to break out 
 
 - **Models:** see [Choose your models](#choose-your-models). **Roles:** the `prompt` texts in the same file.
 - **Your own worker type:** add an entry in `profiles.json`, a line in `limits.json`, and copy a file in `settings/` under the new name.
+- **The picture at the top:** edit `tools/draw-picture.py` and run it with `python3`.
 - **What Claude knows about workers:** `~/.claude/skills/workers/SKILL.md`.
 
 ## Remove it
