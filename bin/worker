@@ -583,7 +583,7 @@ list_changed() {  # sets changed and changed_err
 }
 list_changed
 
-# A log can hold several result events (night-sky, 2026-12-17): take the one with the most turns.
+# A log can hold several result events: take the one with the most turns.
 # Lines that are not JSON (a run killed mid-write) are skipped.
 summary=$(jq -nrR '[inputs | fromjson?]
   | (map(select(.type == "result")) | if length > 0 then max_by(.num_turns // 0) else null end) as $r
