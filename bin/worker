@@ -2,7 +2,7 @@
 # worker: run one lean, clean-context Claude Code worker on a brief (a Markdown file).
 #   worker <profile> <brief.md> [-C <dir>] [--model <id>] [--effort <level>] [--add-dir <dir>]... [--allow <rule>]... [--name <title>]
 #          [--max-turns <n>] [--budget <usd>] [--timeout <min>] [--max-refusals <n>] [--worktree] [--no-sandbox]
-#          [--no-review] [--dry-run]
+#          [--no-review] [--fix-rounds <n>] [--read-dir <dir>]... [--dry-run]
 #   worker login    sign the workers in, once (they have their own Claude login, separate from yours)
 #   worker doctor   test on this machine that the sandbox really holds
 #   worker status [<brief.md>]   the last 15 runs, or one run's status file
@@ -25,6 +25,8 @@
 #                          .mcp.json in them stay read-only (--add-dir <folder> opens a locked folder; submodules aren't covered).
 #                          The network is NOT restricted. Inside it Bash is allowed whole (deny rules still win).
 #     --no-review          coder only: skip the auto-review (for runs whose diff is throwaway)
+#     --fix-rounds <n>     coder only: how often a fresh coder may finish what the review left open (default 2, 0: never)
+#     --read-dir <dir>     one more folder the worker may only read (repeatable)
 #     --dry-run            print the command and stop
 # The worker starts with only its profile: no CLAUDE.md, hooks, plugins, skills or other MCP.
 # It may read the brief's folder (other briefs, their .result.md); reading or writing elsewhere outside the working folder needs --add-dir or --allow.
@@ -36,10 +38,17 @@
 # Auto-review: a coder run that ends done in a git repo whose diff since the run's start (HEAD plus the uncommitted
 # and untracked files then; it counts commits made in the run, uncommitted and new files, not the launcher's own
 # files) touches any file other than *.md/*.txt is followed by `worker reviewer` at the repo top, on a brief filled
-# from review.template.md (<brief>.review-brief.md); the review goes to <brief>.review.md, its outcome (or why it
-# was skipped) to "review" in the coder's status file. No size threshold; a git error means review anyway.
-# A brief line "done: <command>" is run with bash -c in the working folder, in the same sandbox, after the worker ends (10 min limit);
-# its outcome is appended to the result file. The worker is not retried.
+# from review.template.md. The reviewer lists every item of the brief as done, partly, not done, not proven, look (only
+# pictures can settle it: `worker visual` judges those) or needs you. The launcher decides the outcome:
+#   passed         every item done or only for you to check, no finding above low, the done check passes
+#   open items     anything else; a fresh coder gets the open lines (<brief>.fix1.md), then the whole brief is reviewed
+#                  again, up to --fix-rounds times
+#   not reviewed   the run or its review did not finish, changed no code, or the review has no item list
+# Only "passed" counts as done. The outcome is at the end of the result file, in "review" in the status file and in
+# `worker status`; the last review is <brief>.review.md, earlier ones <brief>.review-1.md, ... A git error means review anyway.
+# A brief line "done: <command>" is run with bash -c in the working folder after the worker ends (10 min limit), in the
+# same sandbox; its outcome is appended to the result file. The worker is not retried;
+# a failed check is run once more after the review.
 # Status: <brief>.status.json next to the brief, indexed in ~/.local/state/workers/runs.tsv. States: running, done, failed,
 # max_turns, max_budget, timeout, blocked_permission, killed; `worker status` adds killed? (launcher gone) and stalled? (log quiet 10 min).
 # Overrides for tests: WORKERS_HOME (config folder), WORKERS_STATE_DIR (state folder).
@@ -163,6 +172,8 @@ build_sandbox() {
   done < <(find "$(git -C "$rundir" rev-parse --show-toplevel 2>/dev/null || echo "$rundir")" -maxdepth 4 \
     \( -name .git -o -name node_modules -type d \) -prune -o -name node_modules -type l -print 2>/dev/null)
   dirs=() locks=() pins=() watch_new=()
+  # Read-only folders first: one inside a writable folder follows that folder.
+  for p in ${read_dirs[@]+"${read_dirs[@]}"}; do bw+=(--ro-bind "$p" "$p"); done
   # Writable last, so they win over a read-only parent: the working folder, its repo's git folder, --add-dir, the worktree.
   # With the locks inside them, each path once and a parent before what is in it (the longer path), so none hides another.
   gitdir=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || gitdir=""
@@ -201,7 +212,7 @@ if [ "${1:-}" = doctor ]; then
   fi
   command -v bwrap >/dev/null && command -v git >/dev/null || exit 1
   echo "From inside the sandbox"
-  rundir="$statedir/doctor-$$" worktree=0 add_dirs=() canary="$HOME/.workers-canary-$$"
+  rundir="$statedir/doctor-$$" worktree=0 add_dirs=() read_dirs=() canary="$HOME/.workers-canary-$$"
   dir=$rundir brief=$rundir/docs/brief.md
   mkdir -p "$rundir/docs"; command git -C "$rundir" init -q; : >"$brief"; echo secret >"$canary"
   trap 'rm -rf "$rundir" "$canary"' EXIT
@@ -255,15 +266,16 @@ if [ "${1:-}" = status ]; then
     exit 0
   fi
   [ -f "$index" ] || die "no runs yet ($index)"
-  printf '%-16s  %-10s  %-18s  %5s  %8s  %s\n' STARTED PROFILE STATE TURNS COST BRIEF
+  printf '%-16s  %-10s  %-18s  %5s  %8s  %-14s  %s\n' STARTED PROFILE STATE TURNS COST REVIEW BRIEF
   # one row per status file (a re-run brief shows once, at its latest position), last 15
   awk -F'\t' '{ last[$3] = NR; line[NR] = $0; key[NR] = $3 } END { for (i = 1; i <= NR; i++) if (last[key[i]] == i) print line[i] }' "$index" \
     | tail -n 15 | while IFS=$'\t' read -r started prof sf br; do
       if [ -f "$sf" ]; then
         st=$(shown_state "$sf")
-        IFS=$'\t' read -r turns cost < <(jq -r '[(.turns // "-"), (if .cost_usd then "$\(.cost_usd * 1000 | round / 1000)" else "-" end)] | @tsv' "$sf")
-      else st="(no status)" turns="-" cost="-"; fi
-      printf '%-16s  %-10s  %-18s  %5s  %8s  %s\n' "${started:0:16}" "$prof" "$st" "$turns" "$cost" "$br"
+        IFS=$'\t' read -r turns cost rev < <(jq -r --arg st "$st" '[(.turns // "-"), (if .cost_usd then "$\(.cost_usd * 1000 | round / 1000)" else "-" end),
+          (if .profile != "coder" then "-" elif $st == "killed?" then "not reviewed" else .review.outcome // .review.phase // .review.verdict // "-" end)] | @tsv' "$sf")
+      else st="(no status)" turns="-" cost="-" rev="-"; fi
+      printf '%-16s  %-10s  %-18s  %5s  %8s  %-14s  %s\n' "${started:0:16}" "$prof" "$st" "$turns" "$cost" "$rev" "$br"
     done
   exit 0
 fi
@@ -271,17 +283,19 @@ fi
 command -v claude >/dev/null || die "claude not found in PATH"
 [ -f "$profiles" ] || die "no profiles file at $profiles (run install.sh)"
 
-profile="" brief="" dir="$PWD" model="" effort="" name="" dry=0 worktree=0 sandbox="" review=1
+profile="" brief="" dir="$PWD" model="" effort="" name="" dry=0 worktree=0 sandbox="" review=1 fix_rounds=2
 max_turns="" budget="" timeout_min="" max_refusals=30
-extra=() add_dirs=()
+extra=() add_dirs=() read_dirs=() pass_on=()   # pass_on: --allow and --add-dir as given, for the second round
 while [ $# -gt 0 ]; do
   case "$1" in
     -C) [ $# -ge 2 ] || die "-C needs a folder"; dir=$2; shift 2 ;;
     --model) [ $# -ge 2 ] || die "--model needs an id"; model=$2; shift 2 ;;
     --effort) [[ ${2:-} =~ ^(low|medium|high|xhigh|max)$ ]] || die "--effort needs low, medium, high, xhigh or max"; effort=$2; shift 2 ;;
     --add-dir) [ $# -ge 2 ] || die "--add-dir needs a folder"; [ -d "$2" ] || die "no folder $2"
-      add_dirs+=("$(cd "$2" && pwd -P)"); extra+=(--add-dir "${add_dirs[${#add_dirs[@]}-1]}"); shift 2 ;;
-    --allow) [ $# -ge 2 ] || die "--allow needs a rule"; extra+=(--allowedTools "$2"); shift 2 ;;
+      add_dirs+=("$(cd "$2" && pwd -P)"); extra+=(--add-dir "${add_dirs[${#add_dirs[@]}-1]}"); pass_on+=(--add-dir "$2"); shift 2 ;;
+    --read-dir) [ $# -ge 2 ] || die "--read-dir needs a folder"; [ -d "$2" ] || die "no folder $2"
+      read_dirs+=("$(cd "$2" && pwd -P)"); extra+=(--allowedTools "Read(/${read_dirs[${#read_dirs[@]}-1]}/**)"); shift 2 ;;
+    --allow) [ $# -ge 2 ] || die "--allow needs a rule"; extra+=(--allowedTools "$2"); pass_on+=(--allow "$2"); shift 2 ;;
     --name) [ $# -ge 2 ] || die "--name needs a title"; name=$2; shift 2 ;;
     --max-turns) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--max-turns needs a number"; max_turns=$2; shift 2 ;;
     --budget) [[ ${2:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--budget needs an amount in USD"; budget=$2; shift 2 ;;
@@ -290,6 +304,7 @@ while [ $# -gt 0 ]; do
     --worktree) worktree=1; shift ;;
     --no-sandbox) sandbox=0; shift ;;
     --no-review) review=0; shift ;;
+    --fix-rounds) [[ ${2:-} =~ ^[0-9]$ ]] || die "--fix-rounds needs a number from 0 to 9"; fix_rounds=$2; shift 2 ;;
     --dry-run) dry=1; shift ;;
     -h|--help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p;}' "$0"; exit 0 ;;
     -*) die "unknown option $1" ;;
@@ -325,7 +340,7 @@ if [ "$sandbox" = 1 ]; then   # a missing sandbox is an error, never a silent un
 fi
 check_folder "$dir"
 check_folder "$(dirname "$brief")"   # the worker may read this folder
-for p in ${add_dirs[@]+"${add_dirs[@]}"}; do check_folder "$p"; done
+for p in ${add_dirs[@]+"${add_dirs[@]}"} ${read_dirs[@]+"${read_dirs[@]}"}; do check_folder "$p"; done
 
 slug=$(basename "$brief" .md | sed -E 's/^[0-9]{8}-[0-9]{3}-//')
 case "$profile" in   # one emoji each, without U+FE0F
@@ -393,7 +408,7 @@ if [ "$dry" = 1 ]; then
   printf 'cd %q && ' "$rundir"; printf '%q ' "${cmd[@]}"; printf '> %q\n' "$log"
   echo "# timeout: $([ "$timeout_min" = 0 ] && echo none || echo "$timeout_min min"); refusal stop: same call 3x or $max_refusals in total"
   [ -z "$done_cmd" ] || printf '# done check: cd %q && bash -c %q\n' "$rundir" "$done_cmd"
-  [ "$profile" != coder ] || echo "# auto-review: $([ "$review" = 1 ] && echo "if the run ends done with a git diff beyond *.md/*.txt, worker reviewer on ${brief%.md}.review-brief.md" || echo "off (--no-review)")"
+  [ "$profile" != coder ] || echo "# auto-review: $([ "$review" = 1 ] && echo "if the run ends done with a git diff beyond *.md/*.txt, worker reviewer on ${brief%.md}.review-brief.md; up to $fix_rounds second rounds on what it leaves open" || echo "off (--no-review)")"
   exit 0
 fi
 
@@ -435,7 +450,7 @@ last_event() {
 fail_text() { printf 'run failed or was killed: %s, last event %s, log %s\n' "$1" "$(last_event)" "$log"; }
 
 # Status file: written atomically; the EXIT trap records "killed" if the run did not finish.
-status_json='{}' finished=0 cpid="" result_written=0 rpid=""
+status_json='{}' finished=0 cpid="" result_written=0 rpid="" reviewing=0
 set_status() {
   status_json=$(jq -c --argjson add "$1" '. + $add' <<<"$status_json")
   jq . <<<"$status_json" >"$status.tmp" && mv -f "$status.tmp" "$status"
@@ -447,14 +462,18 @@ on_exit() {
     [ -z "$cpid" ] || sig_run TERM
     set_status "$(jq -nc --argjson rc "$rc" --arg t "$(now)" '{state: "killed", exit_code: $rc, finished_at: $t}')" || true
     [ "$result_written" = 1 ] || fail_text killed >"$result" || true
+    [ "$profile" != coder ] || [ "$review" = 0 ] || review_skip "the coder run was killed" || true
   fi
-  if [ -n "$rpid" ]; then   # killed during the auto-review: stop the reviewer (15 s, then KILL) and keep what it left
+  if [ "$reviewing" = 1 ]; then   # killed during the review or a second round: stop that worker (15 s, then KILL)
     local i=0
-    kill -TERM "$rpid" 2>/dev/null || true
-    while kill -0 "$rpid" 2>/dev/null && [ "$i" -lt 30 ]; do sleep 0.5; i=$((i + 1)); done
-    kill -KILL "$rpid" 2>/dev/null || true
-    wait "$rpid" 2>/dev/null || true
-    review_finish "$rc" killed || true
+    if [ -n "$rpid" ]; then
+      kill -TERM "$rpid" 2>/dev/null || true
+      while kill -0 "$rpid" 2>/dev/null && [ "$i" -lt 30 ]; do sleep 0.5; i=$((i + 1)); done
+      kill -KILL "$rpid" 2>/dev/null || true
+      wait "$rpid" 2>/dev/null || true
+    fi
+    rstate=killed outcome="not reviewed" rnote="stopped before the review was finished"
+    review_report || true
   fi
 }
 set_status "$(jq -nc --argjson pid $$ --arg profile "$profile" --arg model "$run_model" --arg effort "$run_effort" --arg cwd "$rundir" --arg log "$log" \
@@ -544,21 +563,25 @@ own_files_out() {  # drops status files and review briefs (this run's or older o
           *.status.json) [ -f "$top/${f%.status.json}.md" ] && continue ;;
           *.status.json.tmp) [ -f "$top/${f%.status.json.tmp}.md" ] && continue ;;
           *.review-brief.*) [ -f "$top/${f%%.review-brief.*}.md" ] && continue ;;
+          *.look-brief.*) [ -f "$top/${f%%.look-brief.*}.md" ] && continue ;;
         esac ;;
       esac
     fi
     printf '%s\n' "$f"
   done
 }
-changed="" changed_err=""
-if [ -n "$start_snap" ]; then
-  if ! c_diff=$(git -C "$top" diff --name-only "$start_snap" --); then changed_err="git diff --name-only ${start_snap:0:12} failed"
-  elif ! c_new=$(git -C "$top" ls-files --others --exclude-standard); then changed_err="git ls-files --others failed"
-  else
-    changed=$(printf '%s\n%s\n' "$c_diff" "$(comm -13 <(sort -u <<<"$start_untracked") <(sort -u <<<"$c_new"))" | own_files_out | sort -u) \
-      || changed_err="listing the changed files failed"
+list_changed() {  # sets changed and changed_err
+  changed="" changed_err=""
+  if [ -n "$start_snap" ]; then
+    if ! c_diff=$(git -C "$top" diff --name-only "$start_snap" --); then changed_err="git diff --name-only ${start_snap:0:12} failed"
+    elif ! c_new=$(git -C "$top" ls-files --others --exclude-standard); then changed_err="git ls-files --others failed"
+    else
+      changed=$(printf '%s\n%s\n' "$c_diff" "$(comm -13 <(sort -u <<<"$start_untracked") <(sort -u <<<"$c_new"))" | own_files_out | sort -u) \
+        || changed_err="listing the changed files failed"
+    fi
   fi
-fi
+}
+list_changed
 
 # A log can hold several result events (night-sky, 2026-12-17): take the one with the most turns.
 # Lines that are not JSON (a run killed mid-write) are skipped.
@@ -594,9 +617,11 @@ text=$(jq -r '.result // ""' <<<"$summary")
 printf '%s\n' "$text" >"$result"
 result_written=1
 
-# Done check, run by the harness: once, in the working folder, 10 minute limit.
-dc_json='null' dc_line=""
-if [ -n "$done_cmd" ]; then
+# Done check, run by the harness: once, in the working folder, 10 minute limit. It runs code the worker wrote, so after
+# a sandboxed run it gets the same sandbox (fd 3: the prefix's --info-fd, not needed here).
+dc_json='null' dc_line="" dres=""
+done_check() {  # $1: added to the heading in the result file
+  local out dpid t dtimed drc
   out=$(mktemp "${TMPDIR:-/tmp}/worker-done.XXXXXX")
   (cd "$rundir" && exec ${bw[@]+"${bw[@]}"} bash -c "$done_cmd") </dev/null >"$out" 2>&1 3>/dev/null &   # it runs code the worker wrote
   dpid=$! t=0 dtimed=false
@@ -607,7 +632,7 @@ if [ -n "$done_cmd" ]; then
   set +e; wait "$dpid"; drc=$?; set -e
   if [ "$drc" = 0 ] && [ "$dtimed" = false ]; then dres=pass; else dres=fail; fi
   {
-    printf '\n## Harness done check\n\n'
+    printf '\n## Harness done check%s\n\n' "${1:-}"
     # shellcheck disable=SC2016  # literal backticks
     printf -- '- command: `%s`\n' "$done_cmd"
     printf -- '- result: %s (exit %s%s)\n\n' "$dres" "$drc" "$([ "$dtimed" = false ] || echo ', stopped after 10 min')"
@@ -617,6 +642,9 @@ if [ -n "$done_cmd" ]; then
   dc_json=$(jq -nc --arg c "$done_cmd" --arg r "$dres" --argjson rc "$drc" --argjson to "$dtimed" \
     '{command: $c, result: $r, exit_code: $rc, timed_out: $to}')
   dc_line="$dres (exit $drc): $done_cmd"
+}
+if [ -n "$done_cmd" ]; then
+  done_check
   check_planted
 fi
 
@@ -645,43 +673,94 @@ jq -r --arg ch "$claude_home" --arg log "$log" --arg res "$result" --arg state "
   "result:   \($res)",
   "log:      \($log)"' <<<"$summary"
 
-# Auto-review (coder only): a fixed trigger, no size threshold. The outcome goes to "review" in the status file.
-review_file="${brief%.md}.review.md" rbrief="${brief%.md}.review-brief.md"
-rres="${rbrief%.md}.result.md" rstatus="${rbrief%.md}.status.json"
-review_skip() {
-  set_status "$(jq -nc --arg r "$1" '{review: {state: "skipped", reason: $r}}')"
-  echo "review:   skipped, $1"
+# Auto-review (coder only): a fixed trigger, no size threshold. Each round: a reviewer lists every item of the brief with its
+# state, a visual worker judges the items only pictures can settle, and the launcher (not the reviewer) decides the outcome:
+#   passed         every item is done (or only you can check it) and no finding is above low
+#   open items     something is partly done, not done or not proven, a finding is medium or worse, or the done check fails
+#   not reviewed   the run or the review did not finish, or the review has no item list
+# Open items go to a fresh coder (<brief>.fix1.md, ...), then the whole brief is reviewed again, up to --fix-rounds times.
+review_file="${brief%.md}.review.md" rbrief="${brief%.md}.review-brief.md" lbrief="${brief%.md}.look-brief.md"
+rstate="" outcome="" rnote="" rounds=0 rcost=0 judged='{}' built="\`$result\`" pictures=""
+no_marks='{"items":[],"findings":[],"verdict":null}'
+
+review_skip() {  # $1: why nobody reviewed this run
+  outcome="" reviewing=0
+  set_status "$(jq -nc --arg r "$1" '{review: {state: "skipped", outcome: "not reviewed", reason: $r}}')"
+  printf '\n## Review: not reviewed\n\n%s. Nobody has checked this work, so it does not count as done.\n' "$1" >>"$result"
+  echo "review:   not reviewed, $1"
 }
-# The reviewer has ended (or was stopped): its result becomes <brief>.review.md, its outcome goes into the status.
-# $1: the reviewer launcher's exit code; $2: a state that wins over the reviewer's status file (killed).
-# shellcheck disable=SC2016  # literal backticks in the sed pattern
-review_finish() {
-  local rst verdict file=$review_file
-  [ ! -f "$rres" ] || mv -f "$rres" "$review_file"
-  [ -f "$review_file" ] || file=""
-  if [ -n "${2:-}" ]; then rst=$2
-  else rst=$(jq -r '.state // "?"' "$rstatus" 2>/dev/null) || rst="not started (exit $1)"; fi
-  verdict=$(grep -E '^[*_` ]*Verdict:' "$review_file" 2>/dev/null | tail -n 1 | sed -E 's/^[*_` ]*Verdict:[*_` ]*//; s/[*_` ]+$//' || true)
-  set_status "$(jq -nc --arg st "$rst" --argjson rc "$1" --arg v "$verdict" --arg f "$file" --arg b "$rbrief" --arg s "$rstatus" \
-    --argjson cost "$(jq '.cost_usd // 0' "$rstatus" 2>/dev/null || echo 0)" --arg why "$changed_err" \
-    '{review: ({state: $st, exit_code: $rc, verdict: (if $v == "" then null else $v end),
-      file: (if $f == "" then null else $f end), brief: $b, status: $s, cost_usd: $cost}
-      + (if $f == "" then {note: "the reviewer left no result file"} else {} end)
-      + (if $why != "" then {forced: "\($why): reviewed without the list of changed files"} else {} end))}')"
-  echo "review:   $rst, verdict: ${verdict:-none}   (${file:-no review file})"
+review_phase() { set_status "$(jq -nc --arg p "$1" --argjson n "$rounds" '{review: {state: "running", phase: $p, fix_rounds: $n}}')"; }
+
+# Runs another worker in the background, so a TERM/INT to this launcher runs its trap at once (bash defers traps while a
+# foreground child runs) and on_exit stops that worker. trap - INT: as for claude above. Sets cstate and adds to rcost.
+run_worker() {  # $1: its brief, then the worker's arguments
+  local p st="${1%.md}.status.json"; shift
+  rm -f "$st"
+  (trap - INT && exec "$BASH" "$0" "$@" ${sandbox_flag:+"$sandbox_flag"}) </dev/null >/dev/null &
+  rpid=$!
+  set +e; wait "$rpid"; local rc2=$?; set -e
+  rpid=""
+  cstate=$(jq -r '.state // "?"' "$st" 2>/dev/null) || cstate="not started (exit $rc2)"
+  p=$(jq -r '.planted // ""' "$st" 2>/dev/null) || p=""
+  [ -z "$p" ] || planted+="${planted:+, }$p"
+  rcost=$(jq -n --argjson a "$rcost" --argjson b "$(jq '.cost_usd // 0' "$st" 2>/dev/null || echo 0)" '$a + $b')
 }
+
+# Fills a template (pairs: field, value; bash 3.2 has no associative arrays). The quoted value keeps & literal.
+fill() {  # $1: template, $2: output file, then the pairs
+  local out dst=$2
+  out=$(<"$1"); shift 2
+  while [ $# -gt 0 ]; do out=${out//"{{$1}}"/"$2"}; shift 2; done
+  printf '%s\n' "$out" >"$dst"
+}
+
+# The marked lines of a review or picture check, as JSON: {items: [{id, status, text}], findings: [{severity, text}], verdict}.
+marks() {
+  jq -Rsc 'def tidy: gsub("^[\\s*:.–-]+|[\\s*]+$"; "");
+    split("\n") as $l
+    | {items: [$l[] | capture("^\\s*[-*]\\s+\\**`?\\[(?<status>done|partly|not done|not proven|look|needs user)\\]`?\\**\\s*\\**(?<id>R[0-9]+[a-z]?)\\b(?<text>.*)$"; "i")
+          | {id: (.id | ascii_upcase), status: (.status | ascii_downcase), text: (.text | tidy)}],
+       findings: [$l[] | capture("^\\s*([-*]|[0-9]+[.)])\\s+\\**`?\\[(?<severity>critical|high|medium|low)\\]`?(?<text>.*)$"; "i")
+          | {severity: (.severity | ascii_downcase), text: (.text | tidy)}],
+       verdict: ([$l[] | capture("^[*_` ]*Verdict:[*_` ]*(?<v>ready with fixes|not ready|ready)\\b"; "i") | .v | ascii_downcase] | last)}' "$1" 2>/dev/null \
+    || printf '%s' "$no_marks"
+}
+
+# The outcome from the review's marks ($1), the picture check's marks ($2) and the last done check.
+judge() {
+  jq -nc --argjson m "$1" --argjson look "$2" --arg state "$rstate" --arg dc "$dres" --arg cmd "$done_cmd" --argjson before "$judged" '
+    def line: "\(.id) \(.status): \(.text)" + (if .seen then " (pictures: \(.seen))" else "" end);
+    [$m.items[] | if .status != "look" then . else .id as $id | ([$look.items[] | select(.id == $id and .status != "look")] | first) as $l
+        | if $l then . + {status: $l.status, seen: $l.text} else . + {status: "not proven", seen: "no usable picture check"} end end] as $items
+    | [$items[] | select(.status == "partly" or .status == "not done" or .status == "not proven") | line] as $oi
+    | [$m.findings[] | select(.severity != "low") | "finding, \(.severity): \(.text)"] as $of
+    | (if $dc == "fail" then ["the done check fails: \($cmd)"] else [] end) as $od
+    | (if $m.verdict == "not ready" and ($oi + $of + $od) == [] then ["the reviewer says not ready: see the review"] else [] end) as $ov
+    | [$before.open_ids[]? | select(. as $i | $items | all(.id != $i)) | "\(.) not proven: open in the last review and missing from this one"] as $om
+    | ($oi + $om + $of + $od + $ov) as $open
+    | {verdict: $m.verdict, items: ($items | length), items_done: ([$items[] | select(.status == "done")] | length), open: $open,
+       open_ids: ([$items[] | select(.status == "partly" or .status == "not done" or .status == "not proven") | .id] + [$om[] | split(" ")[0]]),
+       for_you: [$items[] | select(.status == "needs user") | "\(.id) \(.text)"],
+       low: [$m.findings[] | select(.severity == "low") | .text],
+       outcome: (if $state != "done" or $m.verdict == null or ($items | length) == 0 then "not reviewed" elif $open == [] then "passed" else "open items" end)}'
+}
+
+date_in() { date -d "+$1 min" +%H:%M 2>/dev/null || date -v "+$1M" +%H:%M; }   # GNU, then macOS
+
+# One review of the whole change against the whole brief. Returns 1 if there is nothing to review or no way to.
 # shellcheck disable=SC2016  # literal backticks (Markdown) in single quotes
-auto_review() {
-  local head code range files tests out tpl=$home/review.template.md
-  [ -n "$start_head" ] || { review_skip "not a git repo"; return 0; }
-  [ -f "$tpl" ] || { review_skip "no review template at $tpl"; return 0; }
+review_once() {
+  local head code range files tests what mins m l='' d dirs=() lm=$no_marks
+  rnote=""
+  [ -n "$start_head" ] || { review_skip "the working folder is not a git repo"; return 1; }
+  [ -f "$home/review.template.md" ] || { review_skip "no review template at $home/review.template.md"; return 1; }
   if [ -n "$changed_err" ]; then   # fail safe: a diff that can't be computed is reviewed, never skipped
     echo "worker: $changed_err; reviewing anyway" >&2
     files="Could not be listed ($changed_err): take them from \`git -C $top status\` and the diff below."
   else
-    [ -n "$changed" ] || { review_skip "no diff since ${start_snap:0:12}"; return 0; }
+    [ -n "$changed" ] || { review_skip "the run changed no files since ${start_snap:0:12}"; return 1; }
     code=$(grep -v -E '\.(md|txt)$' <<<"$changed" || true)
-    [ -n "$code" ] || { review_skip "the diff since ${start_snap:0:12} touches only *.md/*.txt files"; return 0; }
+    [ -n "$code" ] || { review_skip "the run changed only *.md/*.txt files"; return 1; }
     files=$(sed 's/^/- `/; s/$/`/' <<<"$changed")
   fi
 
@@ -696,33 +775,127 @@ auto_review() {
   [ "$start_snap" = "$start_head" ] || range+=". \`$start_snap\` is a snapshot (\`git stash create\`) of the uncommitted changes that were there before the run: they are not part of the change"
   [ -z "$start_untracked" ] || range+=". Files that were untracked before the run are not part of it either"
   if [ -n "$done_cmd" ]; then tests="\`$done_cmd\` (the brief's done check; the launcher ran it after the coder: ${dc_line%%:*})"
+    [ "$dres" != fail ] || tests+=". It failed: see the end of the coder's return, and say whether the change is at fault or the tests only ran out of time on a busy machine"
   else tests="None given: use the ones the coder's brief or return names, else the project's own (README, justfile, Makefile)."; fi
 
-  # Fill the template (pairs: field, value; bash 3.2 has no associative arrays). The quoted value keeps & literal.
-  out=$(<"$tpl")
-  set -- built "The coder's return: \`$result\`. Read it for what the coder says it did and tested." \
-    brief "\`$brief\`" repo "\`$top\`" range "$range" files "$files" tests "$tests" \
-    judge "Correctness first, then whether the change does what the coder's brief asks: nothing missing, nothing beyond it."
-  while [ $# -gt 0 ]; do out=${out//"{{$1}}"/"$2"}; shift 2; done
-  printf '%s\n' "$out" >"$rbrief"
+  change_range=$range
+  what="Every item of the coder's brief first, then correctness, then anything built beyond the brief."
+  pictures="${log%.jsonl}.pictures"; mkdir -p "$pictures"
+  what+=$'\n\n'"Picture folder: \`$pictures\`. It is yours to write in; the picture check reads it."
+  # A reviewer stopped by its time limit leaves nothing. It gets a clock time to start writing, at two thirds of the limit.
+  mins=$(jq -r '.reviewer.timeout_min // 0' "$limits" 2>/dev/null) || mins=0
+  if [ "$mins" -gt 0 ]; then
+    what+=$'\n\n'"Time: it is $(date +%H:%M) now. At $(date_in $((mins * 2 / 3))) stop checking and write the review, whatever is left: it is lost if you are cut off at $(date_in "$mins"). Check \`date\` now and then. Go through all items quickly first, then go deep on the ones most likely wrong; what you didn't get to is \`not proven\`. Give long commands a \`timeout\`."
+  fi
+  if [ "$rounds" -gt 0 ]; then
+    what+=$'\n\n'"This is review $((rounds + 1)). The one before is \`${brief%.md}.review-$rounds.md\`: a fresh coder was sent to finish what it left open. Keep its item numbers, add items it missed, and check every item again in the code as it is now: a fix can break what was done. A finding the coder answered with proof instead of a change: judge that proof."
+  fi
+  fill "$home/review.template.md" "$rbrief" built "The coder's return: $built. Read it for what the coder says it did and tested." \
+    brief "\`$brief\`" repo "\`$top\`" range "$range" files "$files" tests "$tests" judge "$what"
 
-  rm -f "$rres" "$rstatus" "$review_file"   # no stale review from an earlier run of this brief
-  set_status "$(jq -nc --arg b "$rbrief" '{review: {state: "running", brief: $b}}')"
+  rm -f "$review_file" "${rbrief%.md}.result.md"   # no stale review from an earlier run of this brief
+  review_phase reviewing
   echo "review:   running worker reviewer on $rbrief" >&2
-  # In the background, so a TERM/INT to this launcher runs its trap at once (bash defers traps while a foreground
-  # child runs) and on_exit stops the reviewer. trap - INT: as for claude above. -C the repo top: a sandboxed
-  # reviewer then sees the whole repo the diff refers to, even when -C was a subfolder.
-  (trap - INT && exec "$BASH" "$0" reviewer "$rbrief" -C "$top" --name "🔍 review: $slug" ${sandbox_flag:+"$sandbox_flag"}) \
-    </dev/null >/dev/null &
-  rpid=$!
-  local rrc
-  set +e; wait "$rpid"; rrc=$?; set -e
-  rpid=""
-  review_finish "$rrc"
+  for d in ${add_dirs[@]+"${add_dirs[@]}"}; do dirs+=(--read-dir "$d"); done
+  # -C the repo top: a sandboxed reviewer then sees the whole repo the diff refers to, even when -C was a subfolder.
+  run_worker "$rbrief" reviewer "$rbrief" -C "$top" --name "🔍 review: $slug" --add-dir "$pictures" ${dirs[@]+"${dirs[@]}"}
+  rstate=$cstate
+  [ ! -f "${rbrief%.md}.result.md" ] || mv -f "${rbrief%.md}.result.md" "$review_file"
+  [ -f "$review_file" ] || { rnote="the reviewer left no result file"; : >"$review_file"; }
+  m=$(marks "$review_file")
+
+  l=$(jq -r '.items[] | select(.status == "look") | "- \(.id) \(.text)"' <<<"$m")
+  if [ "$rstate" = "done" ] && [ -n "$l" ]; then
+    fill "$home/look.template.md" "$lbrief" brief "\`$brief\`" pictures "\`$pictures\`" items "$l"
+    review_phase "checking pictures"
+    echo "review:   running worker visual on $lbrief" >&2
+    dirs=(); for d in ${add_dirs[@]+"${add_dirs[@]}"}; do dirs+=(--read-dir "$d"); done
+    rm -f "${lbrief%.md}.result.md"
+    run_worker "$lbrief" visual "$lbrief" -C "$top" --name "👀 pictures: $slug" --read-dir "$pictures" ${dirs[@]+"${dirs[@]}"}
+    if [ "$cstate" = "done" ] && [ -f "${lbrief%.md}.result.md" ]; then
+      lm=$(marks "${lbrief%.md}.result.md")
+      { printf '\n## Picture check (worker visual)\n\n'; cat "${lbrief%.md}.result.md"; } >>"$review_file"
+    else rnote="the picture check ended $cstate"; fi
+  fi
+  # A busy machine makes tests time out: a failed done check is run once more before it counts as open.
+  if [ "$dres" = fail ] && [ "$rstate" = "done" ]; then
+    review_phase "done check again"
+    done_check " (run again after the review)"
+    check_planted
+    set_status "$(jq -nc --argjson dc "$dc_json" '{done_check: $dc}')"
+  fi
+  judged=$(judge "$m" "$lm")
+  outcome=$(jq -r .outcome <<<"$judged") || outcome=""
+  [ -n "$outcome" ] || { judged='{}' outcome="not reviewed" rnote="the launcher could not work out the outcome"; }
+  if [ "$outcome" = "not reviewed" ] && [ -z "$rnote" ]; then
+    if [ "$rstate" != "done" ]; then rnote="the review ended $rstate"; else rnote="the review has no item list or no verdict"; fi
+  fi
 }
+
+# A fresh coder on what the last review left open. Returns 1 if that run did not end done (its change is then not reviewed).
+fix_once() {
+  local fbrief="${brief%.md}.fix$rounds.md" args=()
+  mv -f "$review_file" "${brief%.md}.review-$rounds.md"
+  fill "$home/fix.template.md" "$fbrief" brief "\`$brief\`" review "\`${brief%.md}.review-$rounds.md\`" built "$built" range "$change_range" \
+    open "$(jq -r '.open[] | "- " + .' <<<"$judged")" "done" "$([ -z "$done_cmd" ] || printf '\ndone: %s' "$done_cmd")"
+  review_phase "second round $rounds"
+  echo "review:   open items; running worker coder on $fbrief" >&2
+  [ -z "$model" ] || args+=(--model "$model")
+  [ -z "$effort" ] || args+=(--effort "$effort")
+  [ -z "$max_turns" ] || args+=(--max-turns "$max_turns")
+  [ -z "$budget" ] || args+=(--budget "$budget")
+  rm -f "${fbrief%.md}.result.md"
+  run_worker "$fbrief" coder "$fbrief" -C "$rundir" --no-review --timeout "$timeout_min" --max-refusals "$max_refusals" \
+    ${args[@]+"${args[@]}"} ${pass_on[@]+"${pass_on[@]}"}
+  built+=", then \`${fbrief%.md}.result.md\`"
+  if [ "$cstate" != "done" ]; then
+    outcome="not reviewed" rnote="second round $rounds ended $cstate; what it changed was not reviewed"
+    cp -f "${brief%.md}.review-$rounds.md" "$review_file"
+    return 1
+  fi
+  if [ -n "$done_cmd" ]; then
+    dres=$(jq -r '.done_check.result // ""' "${fbrief%.md}.status.json" 2>/dev/null) || dres=""
+    dc_line="$dres (after second round $rounds): $done_cmd"
+  fi
+  list_changed
+}
+
+# The outcome, for the master: in the status file, at the end of the result file and on stdout.
+review_report() {
+  local file=$review_file
+  reviewing=0
+  [ -s "$file" ] || file=""
+  set_status "$(jq -nc --argjson j "$judged" --arg st "$rstate" --arg o "$outcome" --arg n "$rnote" --arg f "$file" --arg b "$rbrief" \
+    --arg p "$pictures" --arg why "$changed_err" --arg planted "$planted" --argjson r "$rounds" --argjson cost "$rcost" '
+    {review: ($j + {state: $st, outcome: $o, fix_rounds: $r, file: (if $f == "" then null else $f end), brief: $b, pictures: $p, cost_usd: $cost}
+      + (if $n != "" then {note: $n} else {} end)
+      + (if $why != "" then {forced: "\($why): reviewed without the list of changed files"} else {} end))}
+    + (if $planted != "" then {planted: $planted} else {} end)')"
+  jq -r --arg planted "$planted" '.review
+    | def list($t; $l): if ($l // []) == [] then empty else "", $t, "", ($l[] | "- " + .) end;
+    "", "## Review: \(.outcome)", "",
+    "\(.items_done // 0) of \(.items // 0) items done after \(.fix_rounds) second round(s). Verdict: \(.verdict // "none"). Review: \(.file // "none")",
+    (if .note then "", "Note: \(.note)." else empty end),
+    (if $planted != "" then "", "WARNING: a worker created \($planted); read it before you use git or open Claude there." else empty end),
+    (if .outcome == "passed" then empty elif .outcome == "not reviewed" then "", "This work does not count as done: its last state was not reviewed."
+     else "", "This work does not count as done. \(if .fix_rounds > 0 then "The second rounds are used up: tell the user what is still open." else "No second round was allowed." end)" end),
+    list("Still open:"; .open), list("Only you can check:"; .for_you), list("Small findings, left as they are:"; .low)' <<<"$status_json" >>"$result"
+  echo "review:   $outcome, $(jq -r '"\(.review.items_done // 0) of \(.review.items // 0) items done, \(.review.fix_rounds) second round(s)"' <<<"$status_json")   (${file:-no review file})"
+}
+
 if [ "$profile" = coder ]; then
-  if [ "$review" = 0 ]; then review_skip "--no-review"
+  if [ "$review" = 0 ]; then
+    set_status '{"review": {"state": "skipped", "outcome": "off", "reason": "--no-review"}}'
+    echo "review:   off (--no-review)"
   elif [ "$state" != "done" ]; then review_skip "the coder run ended $state"
-  else auto_review; fi
+  else
+    reviewing=1
+    while review_once; do
+      [ "$outcome" = "open items" ] && [ "$rounds" -lt "$fix_rounds" ] || break
+      rounds=$((rounds + 1))
+      fix_once || break
+    done
+    [ -z "$outcome" ] || review_report
+  fi
 fi
 exit $rc

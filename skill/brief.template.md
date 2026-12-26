@@ -2,7 +2,7 @@
 
 ## Task
 
-<What the user asked for, in their words. Then the one result you want.>
+<What the user asked for, in their words. Then the one result you want. Several items: number them, each with how to prove it (a command, a picture, what the user can do).>
 
 ## Facts
 

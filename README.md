@@ -6,6 +6,24 @@ One main Claude Code session plans and talks with you. Each task goes to a fresh
 
 **Why bother?** The main session stays short, so it stays sharp and costs less. A worker starts with about 5k tokens and only what the brief says. Code gets a second worker's review by itself.
 
+## What's in it
+
+| Piece | What it is | Where it ends up |
+|---|---|---|
+| `worker` | the launcher: a script that starts one worker, watches it and saves its result | `~/.local/bin/worker` |
+| Profiles | the worker types: role, tools and model of each | `~/.config/workers/profiles.json` |
+| Permissions and caps | what each type may do, and its limit on turns, time and cost | `~/.config/workers/settings/`, `limits.json` |
+| The skill | tells your main session when and how to use workers | `~/.claude/skills/workers/` |
+| Briefs and results | one Markdown file per task, and the worker's answer next to it | `docs/briefs/` in your project |
+
+One coding task runs like this:
+
+1. The main session writes a brief: the task, the facts, what may change, and how to prove each item.
+2. A `coder` does it. If the brief names a check command, the launcher runs it.
+3. A `reviewer` goes through every item of the brief. Items only a picture can settle go to a `visual` worker.
+4. If something is still open, a fresh `coder` finishes it and the review runs again, at most twice.
+5. The launcher writes the outcome: `passed`, `open items` or `not reviewed`. Only `passed` counts as done.
+
 ## Set it up on Windows
 
 The workers run in **WSL2** (Linux inside Windows), because their sandbox needs Linux. You keep using the Claude Code **desktop app** on Windows: it can run a session inside WSL, and that session starts the workers.
@@ -43,13 +61,66 @@ The workers run in **WSL2** (Linux inside Windows), because their sandbox needs 
 
    It affects the whole Ubuntu, so skip it if you use `C:` or `code .` from there. If the desktop app stops working with it, undo it with `--unlock-windows`. The workers' own sandbox hides Windows either way.
 
+## Choose your options
+
+These are the defaults. Decide which ones you want.
+
+| Option | Default | To change it |
+|---|---|---|
+| **Sandbox** (bwrap): the worker sees only its project folder | on | `"sandbox": false` in `limits.json`, or `--no-sandbox` for one run. Then only the permission rules protect you |
+| **Windows locked out** of the whole Ubuntu | off | step 6 above |
+| **Automatic review** of code | on | `--no-review` for one run |
+| **Repair rounds** after a review | up to 2 | `--fix-rounds 0` to `9`. With 2, one task can cost three builds and three reviews |
+| **Own copy of the project** (a git worktree) per worker | off | `--worktree`; use it when two workers write at the same time |
+| **Caps** on turns, time and cost | on | `limits.json` |
+
+You don't type the `--` options yourself: tell the main session, for example "no repair rounds for this one".
+
+### Which sandbox?
+
+The kit uses **bwrap** (bubblewrap), a small Linux tool. It puts the whole worker in the box, needs no Docker, and starts at once. It does not limit the internet. The other ways:
+
+- **Claude Code's own sandbox** (`/sandbox`) also uses bwrap on Linux, but covers only shell commands, not Claude's own file tools. It can limit which websites are reached. It suits your main session, which this kit doesn't box in.
+- **A container or a virtual machine** separates more and takes more work to set up.
+
+Anthropic compares them all in [Choose a sandbox environment](https://code.claude.com/docs/en/sandbox-environments).
+
+## Choose your models
+
+Which model does what is **your decision**. The kit has to start with something, so it comes with these. They are one person's picks from December 2026, not a test result for your work:
+
+| Task | Profile | Comes with | Why | Think about |
+|---|---|---|---|---|
+| Writing code | `coder` | Opus 5.6 | hard changes across many files, long runs | Sonnet 5.6 for small, well-described tasks |
+| Reviewing | `reviewer` | Opus 5.6 | finds more real bugs than the Opus before it, but also more false alarms | a different model from the coder, so they don't share blind spots |
+| Research on the web | `researcher` | Sonnet 5.6 | enough for finding and comparing sources | Opus 5.6 when the question needs hard judgement |
+| Searching a lot of text | `scout` | Haiku 5.5 | fast and cheap | Sonnet 5.6 if it misses things |
+| Judging pictures | `visual` | Fable 5.2 | the author's pick for screenshots and images; not measured | Opus 5.6 if your plan has no Fable |
+
+Before you settle, look at three things: what your plan includes, what each model costs, and how it does on **your** tasks. Start with [the models](https://platform.claude.com/docs/en/models/overview) and [how to choose one](https://platform.claude.com/docs/en/about-claude/models/choosing-a-model). You can have the research done and still decide yourself:
+
+> Use a researcher worker: which Claude model fits each profile in `~/.config/workers/profiles.json`, for the work I do in this project? Use Anthropic's current docs and independent tests, with links. Show me the options with price and trade-offs. Don't change anything; I'll decide.
+
+To set your choice, change `"model"` in `~/.config/workers/profiles.json`. You can add `"effort"` next to it (`low` to `max`: how long the model thinks). To try one out first, ask for a single run with `--model <id>`. Models change every few months, so look again then. The kit runs Claude models only.
+
 ## Use it
 
 In the desktop app, in a WSL session, say for example:
 
 > You are my master session. Use workers: add a dark mode to this app, and find out why the login test is slow.
 
-Claude writes the briefs to `docs/briefs/`, starts the workers, checks the results and tells you. `worker status` shows the last runs. If the main session gets long, ask it for a handoff: it writes `HANDOFF.md`, and a fresh session continues from there. Workers don't read that file.
+Claude writes the briefs to `docs/briefs/`, starts the workers, checks the results and tells you. `worker status` shows the last runs and their review outcome.
+
+### Long work: `HANDOFF.md`
+
+A long session gets slower, costs more and starts to forget. So move to a fresh one before that:
+
+1. Say **"write a handoff"**. The main session writes `HANDOFF.md` in the project: the goal in your words, the facts, what is done, what didn't work, which workers are running, which results are unchecked, and the next step.
+2. Start a new session in the same folder and say **"Read HANDOFF.md and continue"**.
+
+- **Only the main session writes and reads it.** A worker never gets it; its brief carries what it needs.
+- **Two topics at once?** Use one file each, `HANDOFF-<topic>.md`, or they overwrite each other.
+- **It is a note, not history.** The next handoff replaces it.
 
 ## What the sandbox does, and what it doesn't
 
@@ -71,9 +142,9 @@ So:
 
 After a Windows or WSL update, run `worker doctor` again. It tries to break out of the sandbox and says what held.
 
-## Change it
+## Change more
 
-- **Models and roles:** `~/.config/workers/profiles.json`. If your plan lacks a model, put another id there.
+- **Models:** see [Choose your models](#choose-your-models). **Roles:** the `prompt` texts in the same file.
 - **Your own worker type:** add an entry in `profiles.json`, a line in `limits.json`, and copy a file in `settings/` under the new name.
 - **What Claude knows about workers:** `~/.claude/skills/workers/SKILL.md`.
 
@@ -94,6 +165,8 @@ This also removes the workers' login and logs. If you locked Windows out, run `b
 | `the sandbox does not start` | Ubuntu may be blocking bwrap: see [the Claude Code docs](https://code.claude.com/docs/en/sandbox-troubleshooting) |
 | `the workers are not signed in yet` | `~/.local/bin/worker login` |
 | `... is on a Windows drive` | move the project to `~/projects` in Ubuntu |
+| review `open items` | the repair rounds are used up; the end of the result file lists what is open. Decide with the main session |
+| review `not reviewed` | nobody checked this work; the result file says why |
 | state `blocked_permission` | the worker needed something not allowed; read its result file |
 | `Failed to start the systemd user session` when Ubuntu opens | nothing: the workers don't use it |
 | `wsl-pro.service` failed, after locking Windows out | nothing: it looks for a Windows program, which is now off |

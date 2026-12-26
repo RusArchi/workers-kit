@@ -11,7 +11,7 @@ Review one change made by a coder worker.
 
 ## The coder's brief
 
-{{brief}}: what the change was meant to do. Check the diff against it first.
+{{brief}}: what the change was meant to do. Your item list comes from it. Check the diff against it first.
 
 ## The change
 
@@ -31,4 +31,4 @@ Review one change made by a coder worker.
 
 ## Return
 
-Your review in the form your role gives, ending with the `Verdict:` line.
+Your review in the form your role gives: the item list first, ending with the `Verdict:` line.
