@@ -149,6 +149,10 @@ After a Windows or WSL update, run `worker doctor` again. It tries to break out 
 - **The picture at the top:** edit `tools/draw-picture.py` and run it with `python3`.
 - **What Claude knows about workers:** `~/.claude/skills/workers/SKILL.md`.
 
+## Update
+
+Get the newest kit (`cd ~/workers-kit && git pull`, or copy the folder again), then run `bash install.sh`. Settings you didn't edit are replaced; in the ones you did, your changes stay. If you and the kit changed the same thing, yours stays, the kit's version lies next to it as `.new`, and the installer tells you.
+
 ## Remove it
 
 In Ubuntu:

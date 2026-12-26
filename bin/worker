@@ -51,7 +51,7 @@
 # a failed check is run once more after the review.
 # Status: <brief>.status.json next to the brief, indexed in ~/.local/state/workers/runs.tsv. States: running, done, failed,
 # max_turns, max_budget, timeout, blocked_permission, killed; `worker status` adds killed? (launcher gone) and stalled? (log quiet 10 min).
-# Overrides for tests: WORKERS_HOME (config folder), WORKERS_STATE_DIR (state folder).
+# Overrides for tests: WORKERS_HOME (config folder), WORKERS_STATE_DIR (state folder), WORKERS_BINFMT (doctor).
 # Runs in the foreground; background it yourself. Open the session afterwards with the command it prints.
 set -euo pipefail
 PATH="$HOME/.local/bin:$PATH"   # the desktop app's shell may not have it
@@ -207,8 +207,18 @@ if [ "${1:-}" = doctor ]; then
   if [ -f "$claude_home/.credentials.json" ]; then ok "workers are signed in"; else hint "workers are not signed in yet: worker login"; fi
   wsl=0; case "$(uname -r)" in *[Mm]icrosoft*) wsl=1 ;; esac
   if [ "$wsl" = 1 ]; then
-    if compgen -G "/proc/sys/fs/binfmt_misc/WSLInterop*" >/dev/null; then hint "Windows programs can be started from this WSL (outside the sandbox)"; else ok "Windows programs are off in this WSL"; fi
-    if grep -q '^/mnt/[a-z]$' < <(findmnt -rn -t 9p,drvfs,virtiofs -o TARGET); then hint "Windows drives are visible in this WSL (outside the sandbox)"; else ok "Windows drives are not visible in this WSL"; fi
+    drives=0; if grep -q '^/mnt/[a-z]$' < <(findmnt -rn -t 9p,drvfs,virtiofs -o TARGET); then drives=1; fi
+    # The WSLInterop entry is shared by all running distros, so it can come from another one: /etc/wsl.conf decides.
+    # That file counts from the next start. Drives still there although the lock turns them off: not restarted yet.
+    interop_off() {
+      awk -F= '{ gsub(/[ \t\r]/, "") } /^\[/ { s = tolower($0) } s == "[interop]" && tolower($1) == "enabled" { v = tolower($2) }
+        END { exit !(v == "false" || v == "0") }' /etc/wsl.conf 2>/dev/null
+    }
+    if ! compgen -G "${WORKERS_BINFMT:-/proc/sys/fs/binfmt_misc}/WSLInterop*" >/dev/null; then ok "Windows programs are off in this WSL"
+    elif ! interop_off; then hint "Windows programs can be started from this WSL (outside the sandbox)"
+    elif [ "$drives" = 1 ]; then hint "Windows programs are turned off in /etc/wsl.conf: that counts after a restart of this Ubuntu (wsl --terminate <its name>)"
+    else ok "Windows programs are off in this WSL"; fi
+    if [ "$drives" = 1 ]; then hint "Windows drives are visible in this WSL (outside the sandbox)"; else ok "Windows drives are not visible in this WSL"; fi
   fi
   command -v bwrap >/dev/null && command -v git >/dev/null || exit 1
   echo "From inside the sandbox"
